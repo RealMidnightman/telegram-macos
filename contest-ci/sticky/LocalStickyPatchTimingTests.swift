@@ -348,7 +348,12 @@ final class LocalStickyPatchTimingTests: XCTestCase {
             let before = rt.stats.evaluations
             let startWork = work(rt)
             var timings: [UInt64] = [], pure: [UInt64] = [], mixed: [UInt64] = []
+            let diagnostic = ProcessInfo.processInfo.environment["LOOM_STICKY_MIXED_WORK"] == "1"
+            var mixedEvaluations = 0, mixedSteps = 0, mixedFrames = 0
             for ops in events {
+                let structural = diagnostic && ops.contains(where: \.changesStructure)
+                let startEvaluations = structural ? rt.stats.evaluations : 0
+                let startSteps = structural ? work(rt) : 0
                 let start = DispatchTime.now().uptimeNanoseconds
                 for op in ops {
                     rt.animateNextFlush(0.25)
@@ -356,6 +361,11 @@ final class LocalStickyPatchTimingTests: XCTestCase {
                 }
                 _ = rt.flush()
                 let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                if structural {
+                    mixedEvaluations += rt.stats.evaluations - startEvaluations
+                    mixedSteps += work(rt) - startSteps
+                    mixedFrames += 1
+                }
                 if !ops.isEmpty {
                     timings.append(elapsed)
                     if ops.contains(where: \.changesStructure) { mixed.append(elapsed) }
@@ -368,6 +378,10 @@ final class LocalStickyPatchTimingTests: XCTestCase {
                 i == 0 || !VM.equal(field(updated[i], "day"), field(updated[i - 1], "day"))
             }
             XCTAssertEqual(list.stickyRows, expected)
+            if diagnostic {
+                XCTAssertEqual(mixedFrames, 20)
+                print("STICKY_CHAT_MIXED_WORK \(sample) frames=\(mixedFrames) evaluations=\(mixedEvaluations) steps=\(mixedSteps) batchSize=\(MemoryLayout<PendingListOpBatch>.size) batchStride=\(MemoryLayout<PendingListOpBatch>.stride)")
+            }
             print("STICKY_CHAT_SAMPLE \(sample) ms=\(Double(timings.reduce(0,+))/1e6) p50=\(percentile(timings,0.5)) p95=\(percentile(timings,0.95)) pureP50=\(percentile(pure,0.5)) pureP95=\(percentile(pure,0.95)) mixedP95=\(percentile(mixed,0.95)) evaluations=\(rt.stats.evaluations-before) steps=\(work(rt)-startWork) geometry=\(geometryChecksum(list)) rows=\(list.children.count)")
         }
     }

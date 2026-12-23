@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
-unset LOOM_SCREEN_DIRECT_KEYS LOOM_SCREEN_OVERLAY LOOM_EXPECT_STICKY_FAST LOOM_DISTANCE_FILTER_ENABLED LOOM_EXPECT_DISTANCE_SPECIALIZATION
+unset LOOM_STICKY_MIXED_WORK LOOM_SCREEN_DIRECT_KEYS LOOM_SCREEN_OVERLAY LOOM_EXPECT_STICKY_FAST LOOM_DISTANCE_FILTER_ENABLED LOOM_EXPECT_DISTANCE_SPECIALIZATION
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 W="$(mktemp -d "${RUNNER_TEMP:?}/loom-sticky.XXXXXXXX")"
 trap 'rm -rf "$W"' EXIT
@@ -29,9 +29,9 @@ grep -q '^Swift version 6.2.3 (swift-6.2.3-RELEASE)' "$OUT/swift-version.txt"
 cd "$W/loom"
 git init --quiet
 git remote add origin https://github.com/TelegramMessenger/Loom.git
-git fetch --depth=1 origin 572c8dce578a325b226fd2760e0b9589374b6e61
+git fetch --depth=1 origin d7aec7f21fb2b16c8952b6e7b8e6100f3fc25c64
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = 572c8dce578a325b226fd2760e0b9589374b6e61
+test "$(git rev-parse HEAD)" = d7aec7f21fb2b16c8952b6e7b8e6100f3fc25c64
 test -z "$(git status --porcelain)"
 cat <<'HASH' | sha256sum -c -
 42fceab99ec7d549c39c987edfd6a2de79c1b45abe67032c0ed216e6701d1338  Sources/LoomCore/Runtime.swift
@@ -44,7 +44,7 @@ HASH
 (
   cd "$D"
   cat <<'HASH' | sha256sum -c -
-ae3d9e38d499240c9d0700c7bc6058e39b216751fbdeb8bba0243c5c83329427  sticky-production-rebased.patch
+672b1cf452f26cb4e5120378200015f202455dd4a0de16a52434cbf3308a85a0  sticky-production-rebased.patch
 a80f288b872827992a71a83cd8f37fe308bad156bd7c410aff0c68eb3ee6d467  sticky-regressions-rebased.patch
 HASH
 )
@@ -59,7 +59,7 @@ sed -n '/^@@/,$s/^+//p' "$D/sticky-regressions-rebased.patch" > FocusTests/Stick
 cat <<'HASH' | tee "$OUT/focus.sha256" | sha256sum -c -
 9e606c0031a871987f6a827617314b8f485c6db5e20b5c06aa0ed815def2f82f  Package.swift
 80beac11071a1cbb8ec2fc04c2d5d456410f495b839afd907a9f3bf9986e3b3b  FocusTests/FixedMeasurer.swift
-1b374a1e9f11926d17b1768f1346b8d0dcc1d7b88d61b263d40da301c7c23147  FocusTests/LocalStickyPatchTimingTests.swift
+29e05262e21de7106f4bd946f5ed2cfd0d7583b602d405673585dbea0bd2c1d3  FocusTests/LocalStickyPatchTimingTests.swift
 6af8e09046ede85256efed6e206845493a978a587ee8de8c9d424a6421c064a7  FocusTests/SeededData.swift
 0c86ff7aec65303d36e80d3ed6a2b2a6f9dbbb89d4950ba8886f5502bdffc98f  FocusTests/SeededRandom.swift
 5bfefc8aa54b72c8bbf59ec5260c8631b577b1ea616b11403cd0e7dc8ddc4ea7  FocusTests/StickyNeighbourTests.swift
@@ -88,8 +88,8 @@ grep -vE 'Sources/LoomCore/(Runtime|ListOps).swift$' "$OUT/base-source-scenes.sh
 echo 'All non-target tracked Sources and Benchmarks files match baseline hashes.'
 sha256sum -c "$OUT/focus.sha256"
 cat <<'HASH' | sha256sum -c -
-5b128609237bc86fae74e590f571eed0b8f1c705a41e8b9a0237dbf33d633fbc  Sources/LoomCore/Runtime.swift
-1eeb536322c0da1a611b692434daccab602185bd94b5a6f0b92fd951f8dea9b3  Sources/LoomCore/ListOps.swift
+f7e75bdbab459b234b6d1ff9d876f02ddb9e9b83d535ba7c33b8204820712904  Sources/LoomCore/Runtime.swift
+ec52c557568acff8fd59bd396a703748f6b1af74c6df57d519d188efc652dec5  Sources/LoomCore/ListOps.swift
 6f3a0c0326460c260860d1705cbfaccc931e85e659d97fe28845668e51dd222c  Tests/LoomTests/StickyPatchFieldTests.swift
 HASH
 cmp Tests/LoomTests/StickyPatchFieldTests.swift FocusTests/StickyPatchFieldTests.swift
@@ -109,3 +109,13 @@ for kind in baseline candidate candidate baseline candidate baseline baseline ca
   cat "$OUT/paired-$index-$kind.log" >> "$OUT/paired-$kind.log"
 done
 python3 "$D/compare.py" "$OUT/paired-baseline.log" "$OUT/paired-candidate.log"
+
+echo 'Separate structural mixed work diagnostic (not timing evidence)'
+for kind in baseline candidate; do
+  LOOM_STICKY_MIXED_WORK=1 LOOM_STICKY_SAMPLES=3 "$W/$kind.xctest" LoomTests.LocalStickyPatchTimingTests/testOfficialChatFlingStickyPatchTiming 2>&1 | tee "$OUT/mixed-work-$kind.log"
+  sed -n 's/.*STICKY_CHAT_MIXED_WORK [0-9][0-9]* //p' "$OUT/mixed-work-$kind.log" > "$OUT/mixed-work-$kind.txt"
+  test "$(wc -l < "$OUT/mixed-work-$kind.txt")" = 3
+done
+cmp "$OUT/mixed-work-baseline.txt" "$OUT/mixed-work-candidate.txt"
+echo 'Structural mixed frame VM work/evaluations and batch size/stride: exact match'
+cat "$OUT/mixed-work-candidate.txt"

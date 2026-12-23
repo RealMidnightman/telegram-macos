@@ -1,17 +1,17 @@
 diff --git a/Sources/LoomCore/ListOps.swift b/Sources/LoomCore/ListOps.swift
-index 27d616b..e492b05 100644
+index 27d616b..46e51b8 100644
 --- a/Sources/LoomCore/ListOps.swift
 +++ b/Sources/LoomCore/ListOps.swift
-@@ -74,6 +74,7 @@ struct PendingListOpBatch {
+@@ -73,6 +73,7 @@ struct PendingListOpBatch {
+     let oldCount: Int
      var ops: [ResolvedListOp]
      var structural: Bool
-     var rekeyedLists: Set<ObjectIdentifier>
 +    var exactFieldChanges = false
+     var rekeyedLists: Set<ObjectIdentifier>
      var reconciledLists: [ObjectIdentifier: ListReconciliation] = [:]
      var activeItems: [Value]?
- 
 diff --git a/Sources/LoomCore/Runtime.swift b/Sources/LoomCore/Runtime.swift
-index 8d4f4a8..c584e84 100644
+index 8d4f4a8..917c5fb 100644
 --- a/Sources/LoomCore/Runtime.swift
 +++ b/Sources/LoomCore/Runtime.swift
 @@ -3269,6 +3269,7 @@ public final class LoomRuntime {
@@ -38,30 +38,35 @@ index 8d4f4a8..c584e84 100644
              pendingListOps[target] = existing
          } else {
 -            pendingListOps[target] = PendingListOpBatch(oldCount: oldCount, ops: resolved, structural: structural, rekeyedLists: rekeyedLists)
-+            pendingListOps[target] = PendingListOpBatch(oldCount: oldCount, ops: resolved, structural: structural, rekeyedLists: rekeyedLists,
-+                                                        exactFieldChanges: exactFieldChanges && !structural)
++            pendingListOps[target] = PendingListOpBatch(oldCount: oldCount, ops: resolved, structural: structural,
++                                                        exactFieldChanges: exactFieldChanges && !structural, rekeyedLists: rekeyedLists)
          }
  
          let wasClean = changedSlots.isEmpty
-@@ -7046,6 +7050,7 @@ public final class LoomRuntime {
-         var expressions: [Int32] = []
-         var readsIndex = false
-         var neighbours: StickyNeighbours?
-+        var patchFields: [String]?
+@@ -7054,6 +7058,7 @@ public final class LoomRuntime {
      }
  
-     private struct StickyNeighbours {
-@@ -7094,10 +7099,55 @@ public final class LoomRuntime {
-             template.readsIndex = template.readsIndex || expressionReadsLocal(x, index: Int32(node.locals) + 1)
-         }
-         if template.readsIndex { template.neighbours = stickyNeighbours(id, node, template.expressions) }
-+        if trust == .app, profiler == nil, let target = forEachBinding(id)?.target, target.field == nil {
-+            template.patchFields = stickyPatchFields(template.expressions, target: target, item: Int32(node.locals))
-+        }
-         stickyTemplates[id] = template
+     private var stickyTemplates: [Int32: StickyTemplate] = [:]
++    private var stickyPatchFieldCache: [Int32: [String]] = [:]
+     private var headerlessConditionals: Set<Int32> = []
+     private var headerBindings: [Int32: [Int]] = [:]
+ 
+@@ -7098,6 +7103,60 @@ public final class LoomRuntime {
          return template
      }
  
++    private func cachedStickyPatchFields(_ id: Int32, _ node: Node) -> [String] {
++        if let fields = stickyPatchFieldCache[id] { return fields }
++        let fields: [String]
++        if let target = forEachBinding(id)?.target, target.field == nil {
++            fields = stickyPatchFields(stickyTemplate(id, node).expressions, target: target, item: Int32(node.locals)) ?? []
++        } else {
++            fields = []
++        }
++        stickyPatchFieldCache[id] = fields
++        return fields
++    }
++
 +    private func stickyPatchFields(_ expressions: [Int32], target: ListTarget, item: Int32) -> [String]? {
 +        let index = item + 1
 +        var fields: [String] = []
@@ -107,15 +112,17 @@ index 8d4f4a8..c584e84 100644
      private func stickyNeighbours(_ id: Int32, _ node: Node, _ expressions: [Int32]) -> StickyNeighbours? {
          guard let target = forEachBinding(id)?.target else { return nil }
          var neighbours = StickyNeighbours()
-@@ -7563,6 +7613,11 @@ public final class LoomRuntime {
+@@ -7562,6 +7621,13 @@ public final class LoomRuntime {
+ 
      private func applyStickyOps(_ e: Element, node: Node, items: [Value], batch: PendingListOpBatch, changed: SlotSet) {
          guard let sections = e.sectionRows else { return }
++        if !batch.structural, batch.exactFieldChanges, trust == .app, profiler == nil {
++            let fields = cachedStickyPatchFields(e.node, node)
++            if !fields.isEmpty, batch.ops.allSatisfy({ op in
++                guard case let .update(_, _, keys?) = op else { return false }
++                return keys.allSatisfy { !fields.contains($0) }
++            }) { return }
++        }
          let template = stickyTemplate(e.node, node)
-+        if trust == .app, profiler == nil, !batch.structural, batch.exactFieldChanges, let fields = template.patchFields,
-+           batch.ops.allSatisfy({ op in
-+               guard case let .update(_, _, keys?) = op else { return false }
-+               return keys.allSatisfy { !fields.contains($0) }
-+           }) { return }
          var edited: EditedRows?
          if stickyInputsChanged(e, node: node, changed: changed) || (batch.structural && template.readsIndex) {
-             if let neighbours = template.neighbours, !neighbours.otherDeps.intersects(changed) {
