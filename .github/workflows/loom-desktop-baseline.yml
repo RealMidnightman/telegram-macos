@@ -1,0 +1,104 @@
+name: Loom Desktop baseline (software-renderer preflight)
+on:
+  push:
+    branches: [midnight/loom-desktop-baseline-ci]
+    paths: [.github/workflows/loom-desktop-baseline.yml]
+permissions:
+  contents: read
+concurrency:
+  group: loom-desktop-baseline-ci
+  cancel-in-progress: false
+jobs:
+  baseline:
+    if: github.repository == 'RealMidnightman/telegram-macos' && github.actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/loom-desktop-baseline-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      LOOM_PIN: 3d7ffd588a215ef7db757c81d0974f3305e7467c
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Dependencies and pinned public source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/loom-source" "$RUNNER_TEMP/loom-evidence"
+          cd "$RUNNER_TEMP/loom-source"
+          git init -q
+          git remote add origin https://github.com/TelegramMessenger/Loom.git
+          git fetch --depth=1 origin "$LOOM_PIN"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$LOOM_PIN"
+          git rev-parse HEAD > "$RUNNER_TEMP/loom-evidence/commit.txt"
+          git ls-files -s -- Benchmarks/LoomLayoutBench Devkit/desktop/Sources/LoomDesktop/Bench.swift tools/arena > "$RUNNER_TEMP/loom-evidence/fixture-git-blobs.txt"
+          sudo apt-get update
+          sudo apt-get install -y imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config x11-apps xdotool xvfb ffmpeg vulkan-tools
+          ffmpeg -hide_banner -decoders | grep libvpx-vp9
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@d8e84bc3a450686a95474d7d6fa4a3301498debc # v3, official upstream workflow
+        with:
+          swift-version: '6.2.3'
+      - name: Build unmodified official desktop package
+        timeout-minutes: 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/loom-source"
+          test "$(git rev-parse HEAD)" = "$LOOM_PIN"
+          grep -F '1.100.0' Devkit/gpui/rust-toolchain.toml
+          swift --version | tee "$RUNNER_TEMP/loom-evidence/swift.txt"
+          grep -F 'Swift version 6.2.3' "$RUNNER_TEMP/loom-evidence/swift.txt"
+          (cd Devkit/gpui && rustc --version && cargo --version) | tee "$RUNNER_TEMP/loom-evidence/rust.txt"
+          grep -F 'rustc 1.100.0' "$RUNNER_TEMP/loom-evidence/rust.txt"
+          df -h "$RUNNER_TEMP" | tee "$RUNNER_TEMP/loom-evidence/disk.txt"
+          Devkit/desktop/package.sh 2>&1 | tee "$RUNNER_TEMP/loom-evidence/build.log"
+          git diff --exit-code HEAD
+          test -x Devkit/desktop/dist/LoomDesktop/LoomDesktop
+      - name: Unmodified renderer smoke and native desktop benchmark
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/loom-source"
+          evidence="$RUNNER_TEMP/loom-evidence"
+          program="$PWD/Devkit/desktop/dist/LoomDesktop/LoomDesktop"
+          unset WAYLAND_DISPLAY
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          test -r "$VK_DRIVER_FILES"
+          xvfb-run -a -s '-screen 0 1920x1440x24' vulkaninfo --summary > "$evidence/vulkan.txt" 2>&1
+          grep -Ei 'llvmpipe|lavapipe' "$evidence/vulkan.txt"
+          (cd "$(dirname "$program")" && xvfb-run -a -s '-screen 0 1920x1440x24' timeout 30s "$program" --shot "$evidence/home.png")
+          test -s "$evidence/home.png"
+          (cd "$(dirname "$program")" && xvfb-run -a -s '-screen 0 1920x1440x24' timeout 150s "$program" --bench sidebar-drag-reflow --json "$evidence/baseline.json") 2>&1 | tee "$evidence/benchmark.log"
+          python3 - "$evidence/baseline.json" <<'PY'
+          import json,math,sys
+          x=json.load(open(sys.argv[1])); a=x['frameMs']; n=x['frames']
+          assert x['scenario']=='sidebar-drag-reflow' and n>0 and len(a)==n and all(math.isfinite(v) and v>=0 for v in a)
+          assert x['processMs']>0 and x['peakMegabytes']>0 and x['painted']>0
+          print('Software-renderer preflight only:',n,'frames; painted',x['painted'],'CPU ms/frame',x['processMs']/n,'p95 ms',sorted(a)[math.ceil(.95*n)-1],'peak MB',x['peakMegabytes'])
+          PY
+          git diff --exit-code HEAD
+      - name: Optional separate unprivileged software profile
+        if: success()
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/loom-source"
+          evidence="$RUNNER_TEMP/loom-evidence"
+          program="$PWD/Devkit/desktop/dist/LoomDesktop/LoomDesktop"
+          unset WAYLAND_DISPLAY
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          if command -v perf >/dev/null && perf stat -e cpu-clock -- true > "$evidence/perf-probe.txt" 2>&1; then
+            if (cd "$(dirname "$program")" && xvfb-run -a -s '-screen 0 1920x1440x24' timeout 70s perf record -e cpu-clock:u -F 49 --call-graph dwarf,4096 -o "$RUNNER_TEMP/loom-perf.data" -- "$program" --bench sidebar-drag-reflow --json "$RUNNER_TEMP/loom-profile-capture.json") > "$evidence/perf-record.log" 2>&1; then
+              perf report --stdio -i "$RUNNER_TEMP/loom-perf.data" --sort comm,dso,symbol > "$evidence/perf-report.txt" || echo 'Profile report unavailable.' >> "$evidence/perf-record.log"
+            fi
+          else
+            echo 'Unprivileged perf unavailable; no privilege change or profiling claim.' >> "$evidence/perf-probe.txt"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: loom-desktop-baseline-public-evidence
+          path: ${{ runner.temp }}/loom-evidence/
+          if-no-files-found: warn
+          retention-days: 3
