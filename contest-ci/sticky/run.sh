@@ -29,9 +29,9 @@ grep -q '^Swift version 6.2.3 (swift-6.2.3-RELEASE)' "$OUT/swift-version.txt"
 cd "$W/loom"
 git init --quiet
 git remote add origin https://github.com/TelegramMessenger/Loom.git
-git fetch --depth=1 origin b6f315ccfd06f3af0569fc8e7265362746e7890c
+git fetch --depth=1 origin 572c8dce578a325b226fd2760e0b9589374b6e61
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = b6f315ccfd06f3af0569fc8e7265362746e7890c
+test "$(git rev-parse HEAD)" = 572c8dce578a325b226fd2760e0b9589374b6e61
 test -z "$(git status --porcelain)"
 cat <<'HASH' | sha256sum -c -
 42fceab99ec7d549c39c987edfd6a2de79c1b45abe67032c0ed216e6701d1338  Sources/LoomCore/Runtime.swift
