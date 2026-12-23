@@ -1,0 +1,121 @@
+diff --git a/Sources/LoomCore/ListOps.swift b/Sources/LoomCore/ListOps.swift
+index 27d616b..e492b05 100644
+--- a/Sources/LoomCore/ListOps.swift
++++ b/Sources/LoomCore/ListOps.swift
+@@ -74,6 +74,7 @@ struct PendingListOpBatch {
+     var ops: [ResolvedListOp]
+     var structural: Bool
+     var rekeyedLists: Set<ObjectIdentifier>
++    var exactFieldChanges = false
+     var reconciledLists: [ObjectIdentifier: ListReconciliation] = [:]
+     var activeItems: [Value]?
+ 
+diff --git a/Sources/LoomCore/Runtime.swift b/Sources/LoomCore/Runtime.swift
+index 8d4f4a8..c584e84 100644
+--- a/Sources/LoomCore/Runtime.swift
++++ b/Sources/LoomCore/Runtime.swift
+@@ -3269,6 +3269,7 @@ public final class LoomRuntime {
+         var resolved: [ResolvedListOp] = []
+         if !needsFullReconcile { resolved.reserveCapacity(ops.count) }
+         var structural = false
++        var exactFieldChanges = true
+         var rekeyedLists = Set<ObjectIdentifier>()
+         let resourceLists = lazyRowResources.flatMap { resources in
+             boundLists[target]?.filter { resources.bindings[$0.key] != nil }
+@@ -3342,6 +3343,7 @@ public final class LoomRuntime {
+                 if !needsFullReconcile { resolved.append(.move(from: src, to: dst, key: key)) }
+                 structural = true
+             case let .update(key, record, at):
++                exactFieldChanges = false
+                 guard let idx = findIndex(key: key, hint: at) else { continue }
+                 let old = list[idx]
+                 if LazyEdit.same(old, record) { continue }
+@@ -3420,9 +3422,11 @@ public final class LoomRuntime {
+             existing.ops.append(contentsOf: resolved)
+             existing.rekeyedLists.formUnion(rekeyedLists)
+             if structural { existing.structural = true }
++            existing.exactFieldChanges = existing.exactFieldChanges && exactFieldChanges && !structural
+             pendingListOps[target] = existing
+         } else {
+-            pendingListOps[target] = PendingListOpBatch(oldCount: oldCount, ops: resolved, structural: structural, rekeyedLists: rekeyedLists)
++            pendingListOps[target] = PendingListOpBatch(oldCount: oldCount, ops: resolved, structural: structural, rekeyedLists: rekeyedLists,
++                                                        exactFieldChanges: exactFieldChanges && !structural)
+         }
+ 
+         let wasClean = changedSlots.isEmpty
+@@ -7046,6 +7050,7 @@ public final class LoomRuntime {
+         var expressions: [Int32] = []
+         var readsIndex = false
+         var neighbours: StickyNeighbours?
++        var patchFields: [String]?
+     }
+ 
+     private struct StickyNeighbours {
+@@ -7094,10 +7099,55 @@ public final class LoomRuntime {
+             template.readsIndex = template.readsIndex || expressionReadsLocal(x, index: Int32(node.locals) + 1)
+         }
+         if template.readsIndex { template.neighbours = stickyNeighbours(id, node, template.expressions) }
++        if trust == .app, profiler == nil, let target = forEachBinding(id)?.target, target.field == nil {
++            template.patchFields = stickyPatchFields(template.expressions, target: target, item: Int32(node.locals))
++        }
+         stickyTemplates[id] = template
+         return template
+     }
+ 
++    private func stickyPatchFields(_ expressions: [Int32], target: ListTarget, item: Int32) -> [String]? {
++        let index = item + 1
++        var fields: [String] = []
++        func note(_ site: LoomFieldSite) {
++            if !fields.contains(site.name) { fields.append(site.name) }
++        }
++        for x in expressions {
++            let code = exprs[Int(x)].code
++            var at = 0
++            if code.count == 1, case .push = code[0] { continue }
++            if code.count > 4, case .local(index) = code[0], case .push(.int(0)) = code[1],
++               case .binary(.eq) = code[2], case let .shortCircuit(.or, end) = code[3], Int(end) == code.count {
++                at = 4
++            }
++            if at + 1 < code.count, case .local(item) = code[at], case let .field(site) = code[at + 1] {
++                note(site)
++                at += 2
++            } else if at < code.count, case let .localField(local, site) = code[at], local == item {
++                note(site)
++                at += 1
++            } else {
++                return nil
++            }
++            if at == code.count { continue }
++            guard at + 3 < code.count, case let .slot(slot) = code[at], Int(slot) == target.slot,
++                  case .local(index) = code[at + 1] else { return nil }
++            at += 2
++            if case .index = code[at] {
++                at += 1
++            } else {
++                guard at + 2 < code.count, case let .push(.int(step)) = code[at], (-8...8).contains(step),
++                      case let .binary(op) = code[at + 1], op == .add || op == .sub,
++                      case .index = code[at + 2] else { return nil }
++                at += 3
++            }
++            guard at + 2 == code.count, case let .field(site) = code[at],
++                  case let .binary(op) = code[at + 1], op == .eq || op == .ne else { return nil }
++            note(site)
++        }
++        return fields.isEmpty ? nil : fields
++    }
++
+     private func stickyNeighbours(_ id: Int32, _ node: Node, _ expressions: [Int32]) -> StickyNeighbours? {
+         guard let target = forEachBinding(id)?.target else { return nil }
+         var neighbours = StickyNeighbours()
+@@ -7563,6 +7613,11 @@ public final class LoomRuntime {
+     private func applyStickyOps(_ e: Element, node: Node, items: [Value], batch: PendingListOpBatch, changed: SlotSet) {
+         guard let sections = e.sectionRows else { return }
+         let template = stickyTemplate(e.node, node)
++        if trust == .app, profiler == nil, !batch.structural, batch.exactFieldChanges, let fields = template.patchFields,
++           batch.ops.allSatisfy({ op in
++               guard case let .update(_, _, keys?) = op else { return false }
++               return keys.allSatisfy { !fields.contains($0) }
++           }) { return }
+         var edited: EditedRows?
+         if stickyInputsChanged(e, node: node, changed: changed) || (batch.structural && template.readsIndex) {
+             if let neighbours = template.neighbours, !neighbours.otherDeps.intersects(changed) {

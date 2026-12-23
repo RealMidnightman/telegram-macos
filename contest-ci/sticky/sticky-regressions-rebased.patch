@@ -1,0 +1,243 @@
+diff --git a/Tests/LoomTests/StickyPatchFieldTests.swift b/Tests/LoomTests/StickyPatchFieldTests.swift
+new file mode 100644
+index 0000000..e61d819
+--- /dev/null
++++ b/Tests/LoomTests/StickyPatchFieldTests.swift
+@@ -0,0 +1,237 @@
++import Foundation
++import XCTest
++@testable import LoomCompiler
++@testable import LoomCore
++
++final class StickyPatchFieldTests: XCTestCase {
++    private final class Measurer: TextMeasurer {
++        func measureText(_ element: Element, maxWidth: CGFloat) -> CGSize {
++            let w = CGFloat(element.style.text.count * 7)
++            if maxWidth.isFinite, maxWidth > 0, w > maxWidth {
++                return CGSize(width: maxWidth, height: 16 * (w / maxWidth).rounded(.up))
++            }
++            return CGSize(width: w, height: 16)
++        }
++        func imageSize(_ element: Element) -> CGSize { CGSize(width: 30, height: 40) }
++    }
++
++    private func runtime(_ doc: Document, items: [Value], slot: String = "items", size: CGSize = CGSize(width: 320, height: 480),
++                         environment: LoomEnvironment? = nil) throws -> (LoomRuntime, LayoutEngine, Element) {
++        let rt = LoomRuntime(document: doc, environment: environment, initialState: [slot: .list(items)], trust: .app)
++        _ = rt.flush()
++        let engine = LayoutEngine(measurer: Measurer())
++        engine.layout(rt.root, in: size)
++        let row = try XCTUnwrap(rt.lazyForEaches.first)
++        XCTAssertTrue(row.offsetsValid)
++        return (rt, engine, row)
++    }
++
++    private func record(_ key: Int, _ day: String, _ header: Bool = false) -> Value {
++        .record(["id": .int(key), "day": .string(day), "header": .bool(header), "bounce": .int(0), "progress": .int(0)])
++    }
++
++    func testUnrelatedDirectHeaderPatchesAndStructuralFallback() throws {
++        let doc = try LoomCompiler.compile("""
++        state items = []
++        ScrollView {
++            LazyGrid(columns: 8, spacing: 4, cellHeight: 44) {
++                for item in items key item.id {
++                    if item.header { Text(item.day).section().sticky() }
++                    else { Text(item.bounce) }
++                }
++            }
++        }
++        """)
++        let items = (0..<1000).map { record($0, "d\($0)", $0 % 50 == 0) }
++        let (rt, engine, list) = try runtime(doc, items: items)
++        let expected = Array(stride(from: 0, to: 1000, by: 50))
++        XCTAssertEqual(list.stickyRows, expected)
++        let before = rt.stats.evaluations
++        XCTAssertTrue(rt.applyListOps("items", [
++            .patch(key: .int(749), fields: ["bounce": .int(1)], at: 749),
++            .patch(key: .int(750), fields: ["progress": .int(4)], at: 750),
++            .patch(key: .int(751), fields: ["bounce": .int(5), "progress": .int(1)], at: 751),
++        ]))
++        _ = rt.flush()
++        XCTAssertLessThan(rt.stats.evaluations - before, 5)
++        XCTAssertEqual(list.stickyRows, expected)
++        XCTAssertEqual(list.sectionRows, expected)
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        XCTAssertTrue(rt.applyListOps("items", [
++            .patch(key: .int(750), fields: ["header": .bool(false)], at: 750),
++            .patch(key: .int(751), fields: ["header": .bool(true), "bounce": .int(7)], at: 751),
++        ]))
++        _ = rt.flush()
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        let replaced = expected.map { $0 == 750 ? 751 : $0 }
++        XCTAssertEqual(list.stickyRows, replaced)
++        XCTAssertTrue(rt.applyListOps("items", [
++            .insert(at: 740, record: record(2000, "inserted", true)),
++            .patch(key: .int(900), fields: ["bounce": .int(10)], at: 901),
++        ]))
++        _ = rt.flush()
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        let inserted = (replaced.map { $0 >= 740 ? $0 + 1 : $0 } + [740]).sorted()
++        XCTAssertEqual(list.stickyRows, inserted)
++        XCTAssertTrue(rt.applyListOps("items", [.remove(key: .int(2000), at: 740)]))
++        _ = rt.flush()
++        XCTAssertEqual(list.stickyRows, replaced)
++    }
++
++    func testMixedPendingPatchAndWholeRecordUpdateRetainsHeaderEvaluation() throws {
++        let doc = try LoomCompiler.compile("""
++        state items = []
++        ScrollView { List { for item in items key item.id {
++            if item.header { Text("header").sticky() }
++            Rect().frame(height: 30)
++        } } }
++        """)
++        let items = (0..<1000).map { record($0, "d\($0)", $0 == 800) }
++        let (rt, _, list) = try runtime(doc, items: items)
++        let before = rt.stats.evaluations
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(799), fields: ["bounce": .int(1)], at: 799)]))
++        let replacement = Value.record(["id": .int(800), "day": .string("d800"), "header": .bool(true), "bounce": .int(2), "progress": .int(0)])
++        XCTAssertTrue(rt.applyListOps("items", [.update(key: .int(800), record: replacement, at: 800)]))
++        _ = rt.flush()
++        XCTAssertEqual(list.stickyRows, [800])
++        XCTAssertGreaterThan(rt.stats.evaluations - before, 0, "mixed batch retains general header evaluation")
++    }
++
++    func testWholeValueReplacementAndOtherSlotInputsStayOnFallback() throws {
++        let direct = try LoomCompiler.compile("""
++        state items = []
++        ScrollView { List { for item in items key item.id {
++            if item.header { Text("header").sticky() }
++            Rect().frame(height: 30)
++        } } }
++        """)
++        let items = (0..<100).map { record($0, "d\($0)", $0 == 80) }
++        let (rt, _, list) = try runtime(direct, items: items)
++        XCTAssertEqual(list.stickyRows, [80])
++        XCTAssertTrue(rt.applyListOps("items", [.update(key: .int(80), record: .string("replacement"), at: 80)]))
++        _ = rt.flush()
++        XCTAssertEqual(list.stickyRows ?? [], [])
++
++        let dynamic = try LoomCompiler.compile("""
++        state items = []
++        state enabled = true
++        ScrollView { List { for item in items key item.id {
++            if item.header && enabled { Text("header").sticky() }
++            Rect().frame(height: 30)
++        } } }
++        """)
++        let (live, _, dynamicList) = try runtime(dynamic, items: items)
++        XCTAssertEqual(dynamicList.stickyRows, [80])
++        live.set("enabled", .bool(false))
++        XCTAssertTrue(live.applyListOps("items", [.patch(key: .int(80), fields: ["bounce": .int(1)], at: 80)]))
++        _ = live.flush()
++        XCTAssertEqual(dynamicList.stickyRows ?? [], [])
++    }
++
++    func testFixedStickyClassificationAndSectionOnlyAcrossPendingPatches() throws {
++        let source = """
++        state items = []
++        ScrollView { List { for item in items key item.id {
++            if item.header { Text("header").sticky(item.mode) }
++            Rect().frame(height: 30)
++        } } }
++        """
++        let doc = try LoomCompiler.compile(source)
++        let items: [Value] = (0..<1000).map { i in
++            .record(["id": .int(i), "header": .bool(i == 800), "mode": .string("fixed"), "bounce": .int(0)])
++        }
++        let (rt, engine, list) = try runtime(doc, items: items)
++        XCTAssertEqual(list.stickyRows, [800])
++        XCTAssertTrue(list.stickyFixed)
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(799), fields: ["bounce": .int(1)], at: 799)]))
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(800), fields: ["mode": .bool(true)], at: 800)]))
++        _ = rt.flush()
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        XCTAssertEqual(list.stickyRows, [800])
++        XCTAssertFalse(list.stickyFixed)
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(800), fields: ["mode": .bool(false)], at: 800)]))
++        _ = rt.flush()
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        XCTAssertEqual(list.stickyRows ?? [], [])
++        XCTAssertFalse(list.stickyFixed)
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(800), fields: ["mode": .string("fixed")], at: 800)]))
++        _ = rt.flush()
++        XCTAssertEqual(list.stickyRows, [800])
++        XCTAssertTrue(list.stickyFixed)
++
++        let section = try LoomCompiler.compile(source.replacingOccurrences(of: ".sticky(item.mode)", with: ".section(item.mode)"))
++        let (sectionRT, _, sectionList) = try runtime(section, items: items)
++        XCTAssertEqual(sectionList.sectionRows, [800])
++        XCTAssertEqual(sectionList.stickyRows ?? [], [])
++        XCTAssertTrue(sectionRT.applyListOps("items", [.patch(key: .int(799), fields: ["bounce": .int(9)], at: 799)]))
++        XCTAssertTrue(sectionRT.applyListOps("items", [.patch(key: .int(800), fields: ["mode": .bool(false)], at: 800)]))
++        _ = sectionRT.flush()
++        XCTAssertEqual(sectionList.sectionRows ?? [], [])
++        XCTAssertEqual(sectionList.stickyRows ?? [], [])
++    }
++
++    func testNeighbourHeadersAfterUnrelatedAndPrecedingFieldEdits() throws {
++        let doc = try LoomCompiler.compile("""
++        state items = []
++        ScrollView { List { for item, i in items key item.id {
++            if i == 0 || item.day != items[i - 1].day { Text(item.day).sticky() }
++            Rect().frame(height: 30)
++        } } }
++        """)
++        var items = (0..<1000).map { record($0, "d\($0 / 10)") }
++        let (rt, engine, list) = try runtime(doc, items: items)
++        let expected = Array(stride(from: 0, to: 1000, by: 10))
++        XCTAssertEqual(list.stickyRows, expected)
++        let before = rt.stats.evaluations
++        XCTAssertTrue(rt.applyListOps("items", [
++            .patch(key: .int(749), fields: ["bounce": .int(1)], at: 749),
++            .patch(key: .int(750), fields: ["progress": .int(5)], at: 750),
++        ]))
++        _ = rt.flush()
++        XCTAssertLessThan(rt.stats.evaluations - before, 6)
++        XCTAssertEqual(list.stickyRows, expected)
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(749), fields: ["day": .string("d75")], at: 749)]))
++        _ = rt.flush()
++        engine.layout(rt.root, in: CGSize(width: 320, height: 480))
++        XCTAssertEqual(list.stickyRows, expected.map { $0 == 750 ? 749 : $0 })
++        guard case let .list(updated) = rt.value(of: "items") else { return XCTFail("missing items") }
++        items = updated
++        let (_, _, fresh) = try runtime(doc, items: items)
++        XCTAssertEqual(list.stickyRows, fresh.stickyRows)
++        XCTAssertEqual(list.sectionRows, fresh.sectionRows)
++        items[749] = record(749, "d74")
++        rt.set("items", .list(items))
++        _ = rt.flush()
++        XCTAssertEqual(list.stickyRows, expected)
++    }
++
++    func testComplexHostPredicateMustReevaluateUnrelatedPatch() throws {
++        final class Environment: LoomEnvironment {
++            var header = true
++            var calls = 0
++            func localized(_ key: String) -> String {
++                calls += 1
++                return header ? "yes" : "no"
++            }
++        }
++        let doc = try LoomCompiler.compile("""
++        state items = []
++        ScrollView { List { for item in items key item.id {
++            if l10n(item.day) == "yes" { Text("header").sticky() }
++            Rect().frame(height: 30)
++        } } }
++        """)
++        let env = Environment()
++        let items = (0..<80).map { record($0, "d\($0)") }
++        let (rt, _, list) = try runtime(doc, items: items, environment: env)
++        XCTAssertEqual(list.stickyRows?.count, items.count)
++        env.header = false
++        env.calls = 0
++        XCTAssertTrue(rt.applyListOps("items", [.patch(key: .int(79), fields: ["bounce": .int(4)], at: 79)]))
++        _ = rt.flush()
++        XCTAssertGreaterThan(env.calls, 0, "do not skip host calls")
++        XCTAssertFalse(list.stickyRows?.contains(79) ?? true)
++    }
++
++}
