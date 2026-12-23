@@ -1,0 +1,23 @@
+name: Loom sticky differential (public-runner logs)
+on:
+  push:
+    branches: [midnight/loom-sticky-ci]
+    paths: ['.github/workflows/loom-sticky-ab.yml']
+permissions:
+  contents: read
+concurrency:
+  group: loom-sticky-ab
+  cancel-in-progress: false
+jobs:
+  sticky:
+    if: github.repository == 'RealMidnightman/telegram-macos' && github.ref == 'refs/heads/midnight/loom-sticky-ci' && github.event_name == 'push' && github.actor == 'RealMidnightman'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Exact Swift and upstream Loom differential
+        shell: bash
+        run: bash contest-ci/sticky/run.sh
