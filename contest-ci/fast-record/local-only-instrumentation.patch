@@ -1,0 +1,64 @@
+--- a/Sources/LoomCore/Runtime.swift
++++ b/Sources/LoomCore/Runtime.swift
+@@ -3622,9 +3622,61 @@
++    #if LOOM_FAST_RECORD_SCREEN
++    static let fastRecordScreenEnabled = ProcessInfo.processInfo.environment["LOOM_FAST_RECORD_ENABLED"] == "1"
++    static let fastRecordScreenCounting = ProcessInfo.processInfo.environment["LOOM_FAST_RECORD_COUNTING"] == "1"
++    private(set) var fastRecordScreenVisits = 0
++    private(set) var fastRecordScreenChecks = 0
++    private(set) var fastRecordScreenHits = 0
++
++    func fastRecordScreenCompare(primary: Int, fields: [String], whole: SlotSet, records: [LocalRecordChange]) -> (fast: Int, fallback: Int, mismatch: Int?) {
++        let savedLocal = localPatchLocal
++        let savedFields = localPatchFields
++        let savedWhole = localPatchWhole
++        let savedRecords = localPatchRecords
++        localPatchLocal = primary
++        localPatchFields = fields
++        localPatchWhole = whole
++        localPatchRecords = records
++        defer {
++            localPatchLocal = savedLocal
++            localPatchFields = savedFields
++            localPatchWhole = savedWhole
++            localPatchRecords = savedRecords
++        }
++        var fast = 0
++        var fallback = 0
++        for i in exprs.indices {
++            let ex = exprs[i]
++            let x = Int32(i)
++            if let match = fastRecordPatchMatches(ex) {
++                fast += 1
++                if match != recordPatchMatches(x) { return (fast, fallback, i) }
++            } else {
++                fallback += 1
++            }
++            let reference = !ex.usesLocals ? false : primary < 0 ? true :
++                records.isEmpty ? localPatchMatches(ex) : recordPatchMatches(x)
++            if localAffected(ex, x) != reference { return (fast, fallback, i) }
++        }
++        return (fast, fallback, nil)
++    }
++    #endif
++
+     @inline(__always)
+     private func localAffected(_ ex: Expr, _ x: Int32) -> Bool {
++        #if LOOM_FAST_RECORD_SCREEN
++        if LoomRuntime.fastRecordScreenCounting { fastRecordScreenVisits += 1 }
++        #endif
+         guard ex.usesLocals else { return false }
+         if localPatchLocal < 0 { return true }
+         if localPatchRecords.isEmpty { return localPatchMatches(ex) }
++        #if LOOM_FAST_RECORD_SCREEN
++        if LoomRuntime.fastRecordScreenCounting { fastRecordScreenChecks += 1 }
++        if LoomRuntime.fastRecordScreenEnabled, let matched = fastRecordPatchMatches(ex) {
++            if LoomRuntime.fastRecordScreenCounting { fastRecordScreenHits += 1 }
++            return matched
++        }
++        #else
+         if let matched = fastRecordPatchMatches(ex) { return matched }
++        #endif
+         return recordPatchMatches(x)
+     }
+ 

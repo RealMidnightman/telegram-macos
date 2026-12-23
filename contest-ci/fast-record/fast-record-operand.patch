@@ -1,0 +1,37 @@
+--- a/Sources/LoomCore/Runtime.swift
++++ b/Sources/LoomCore/Runtime.swift
+@@ -3624,7 +3624,34 @@
+         guard ex.usesLocals else { return false }
+         if localPatchLocal < 0 { return true }
+         if localPatchRecords.isEmpty { return localPatchMatches(ex) }
++        if let matched = fastRecordPatchMatches(ex) { return matched }
+         return recordPatchMatches(x)
++    }
++
++    @inline(__always)
++    private func fastRecordPatchMatches(_ ex: Expr) -> Bool? {
++        switch ex.fast {
++        case let .operand(o): return operandMatchesRecordPatch(o)
++        case let .binary(a, b, _): return operandMatchesRecordPatch(a) || operandMatchesRecordPatch(b)
++        case .none: return nil
++        }
++    }
++
++    @inline(__always)
++    private func operandMatchesRecordPatch(_ op: Operand) -> Bool {
++        switch op {
++        case let .local(l):
++            if localPatchWhole.contains(l) || l == localPatchLocal { return true }
++            for change in localPatchRecords where change.local == l { return true }
++        case let .localField(l, site):
++            if localPatchWhole.contains(l) { return true }
++            if l == localPatchLocal { return localPatchFields.contains(site.name) }
++            for change in localPatchRecords where change.local == l {
++                if change.keys.contains(site.name) { return true }
++            }
++        default: break
++        }
++        return false
+     }
+ 
+     private func localReads(_ x: Int32) -> LocalReadSummary {
