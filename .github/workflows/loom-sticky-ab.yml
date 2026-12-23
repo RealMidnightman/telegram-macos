@@ -1,4 +1,4 @@
-name: Loom sticky differential (public-runner logs)
+name: Loom sticky differential 572c8dc revalidation (public-runner logs)
 on:
   push:
     branches: [midnight/loom-sticky-ci]
