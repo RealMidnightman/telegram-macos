@@ -12,7 +12,7 @@ jobs:
   baseline:
     if: github.repository == 'RealMidnightman/telegram-macos' && github.actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/loom-desktop-baseline-ci'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     env:
       LOOM_PIN: 3d7ffd588a215ef7db757c81d0974f3305e7467c
       GIT_TERMINAL_PROMPT: '0'
@@ -37,8 +37,31 @@ jobs:
       - uses: swift-actions/setup-swift@d8e84bc3a450686a95474d7d6fa4a3301498debc # v3, official upstream workflow
         with:
           swift-version: '6.2.3'
+      - name: Verify software Vulkan before expensive build
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/loom-evidence"
+          dpkg-query -W mesa-vulkan-drivers | tee "$evidence/mesa-version.txt"
+          dpkg -L mesa-vulkan-drivers | tee "$evidence/mesa-package-files.txt"
+          mapfile -t icds < <(dpkg -L mesa-vulkan-drivers | grep -E '/vulkan/icd\.d/lvp_icd(\.[^/]+)?\.json$' | sort -u || true)
+          printf 'LVP ICD candidates: %s\n' "${icds[*]}"
+          if (( ${#icds[@]} != 1 )) || [[ ! -r "${icds[0]:-}" ]]; then
+            echo 'Cannot identify exactly one readable lavapipe ICD from the installed amd64 package.' >&2
+            exit 1
+          fi
+          export VK_DRIVER_FILES="${icds[0]}"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/loom-xdg-runtime"
+          install -d -m 700 "$XDG_RUNTIME_DIR"
+          unset WAYLAND_DISPLAY
+          printf 'VK_DRIVER_FILES=%s\nXDG_RUNTIME_DIR=%s\n' "$VK_DRIVER_FILES" "$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          cat "$VK_DRIVER_FILES" | tee "$evidence/lvp-manifest.json"
+          xvfb-run -a -s '-screen 0 1920x1440x24' timeout 45s vulkaninfo --summary 2>&1 | tee "$evidence/vulkan.txt"
+          grep -Ei 'llvmpipe|lavapipe' "$evidence/vulkan.txt" || { echo 'Software Vulkan device absent'; exit 1; }
+          grep -F 'PHYSICAL_DEVICE_TYPE_CPU' "$evidence/vulkan.txt" || { echo 'Expected CPU Vulkan device absent'; exit 1; }
       - name: Build unmodified official desktop package
-        timeout-minutes: 27
+        timeout-minutes: 30
         shell: bash
         run: |
           set -euo pipefail
@@ -53,6 +76,14 @@ jobs:
           Devkit/desktop/package.sh 2>&1 | tee "$RUNNER_TEMP/loom-evidence/build.log"
           git diff --exit-code HEAD
           test -x Devkit/desktop/dist/LoomDesktop/LoomDesktop
+          sha256sum Devkit/desktop/dist/LoomDesktop.tar.gz | tee "$RUNNER_TEMP/loom-evidence/package.sha256"
+          size=$(stat -c %s Devkit/desktop/dist/LoomDesktop.tar.gz)
+          printf 'Package bytes: %s\n' "$size"
+          if (( size <= 100*1024*1024 )); then
+            cp Devkit/desktop/dist/LoomDesktop.tar.gz "$RUNNER_TEMP/loom-evidence/"
+          else
+            echo 'Package too large for bounded artifact; preserving metadata and logs only.'
+          fi
       - name: Unmodified renderer smoke and native desktop benchmark
         timeout-minutes: 5
         shell: bash
@@ -62,10 +93,8 @@ jobs:
           evidence="$RUNNER_TEMP/loom-evidence"
           program="$PWD/Devkit/desktop/dist/LoomDesktop/LoomDesktop"
           unset WAYLAND_DISPLAY
-          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          test -r "$VK_DRIVER_FILES"
-          xvfb-run -a -s '-screen 0 1920x1440x24' vulkaninfo --summary > "$evidence/vulkan.txt" 2>&1
-          grep -Ei 'llvmpipe|lavapipe' "$evidence/vulkan.txt"
+          printf 'Using ICD %s\n' "$VK_DRIVER_FILES"
+          test -r "$VK_DRIVER_FILES" || { echo "Missing discovered ICD $VK_DRIVER_FILES"; exit 1; }
           (cd "$(dirname "$program")" && xvfb-run -a -s '-screen 0 1920x1440x24' timeout 30s "$program" --shot "$evidence/home.png")
           test -s "$evidence/home.png"
           (cd "$(dirname "$program")" && xvfb-run -a -s '-screen 0 1920x1440x24' timeout 150s "$program" --bench sidebar-drag-reflow --json "$evidence/baseline.json") 2>&1 | tee "$evidence/benchmark.log"
@@ -87,7 +116,7 @@ jobs:
           evidence="$RUNNER_TEMP/loom-evidence"
           program="$PWD/Devkit/desktop/dist/LoomDesktop/LoomDesktop"
           unset WAYLAND_DISPLAY
-          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          test -r "$VK_DRIVER_FILES" || { echo "Missing discovered ICD $VK_DRIVER_FILES"; exit 1; }
           if command -v perf >/dev/null && perf stat -e cpu-clock -- true > "$evidence/perf-probe.txt" 2>&1; then
             if (cd "$(dirname "$program")" && xvfb-run -a -s '-screen 0 1920x1440x24' timeout 70s perf record -e cpu-clock:u -F 49 --call-graph dwarf,4096 -o "$RUNNER_TEMP/loom-perf.data" -- "$program" --bench sidebar-drag-reflow --json "$RUNNER_TEMP/loom-profile-capture.json") > "$evidence/perf-record.log" 2>&1; then
               perf report --stdio -i "$RUNNER_TEMP/loom-perf.data" --sort comm,dso,symbol > "$evidence/perf-report.txt" || echo 'Profile report unavailable.' >> "$evidence/perf-record.log"
@@ -101,4 +130,4 @@ jobs:
           name: loom-desktop-baseline-public-evidence
           path: ${{ runner.temp }}/loom-evidence/
           if-no-files-found: warn
-          retention-days: 3
+          retention-days: 1
