@@ -1,0 +1,23 @@
+name: Loom fast record operand differential (public runner)
+on:
+  push:
+    branches: [midnight/loom-fast-record-ci]
+    paths: ['.github/workflows/loom-fast-record-ab.yml']
+permissions:
+  contents: read
+concurrency:
+  group: loom-fast-record-ab
+  cancel-in-progress: false
+jobs:
+  fast-record:
+    if: github.repository == 'RealMidnightman/telegram-macos' && github.ref == 'refs/heads/midnight/loom-fast-record-ci' && github.event_name == 'push' && github.actor == 'RealMidnightman'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Guarded Swift and Loom differential
+        shell: bash
+        run: bash contest-ci/fast-record/run.sh
