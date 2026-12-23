@@ -1,0 +1,67 @@
+name: Wallet native PlatformMac check
+
+'on':
+  push:
+    branches:
+      - midnight/wallet-native-check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wallet-native-check-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  platformmac:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.event.repository.fork == true && github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Check out exact public fork commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Fetch only the public Loom submodule at its exact pin
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          expected="$(git ls-tree HEAD packages/Loom | awk '{print $3}')"
+          test "$expected" = c8e5debc26c0961d74d06e60548073476f0c1460
+          git config --local submodule.packages/Loom.url https://github.com/TelegramMessenger/Loom.git
+          git -c protocol.file.allow=never submodule update --init --depth 1 --jobs 1 -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$expected"
+          test "$(git -C packages/Loom remote get-url origin)" = https://github.com/TelegramMessenger/Loom.git
+          git submodule status -- packages/Loom
+
+      - name: Report macOS, toolchain and Metal device availability
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+          swift -e 'import Metal; if let device = MTLCreateSystemDefaultDevice() { print("METAL_DEVICE_AVAILABLE: \(device.name)") } else { print("METAL_DEVICE_UNAVAILABLE: actual shader rendering cannot be verified on this runner") }'
+
+      - name: Build production PlatformMac and run the native missing-shader test
+        shell: bash
+        timeout-minutes: 19
+        run: |
+          set -euo pipefail
+          test -f packages/PlatformMac/Tests/PlatformMacTests/MacShaderLibraryTests.swift
+          git grep -F 'public func shaderLibraryContains' -- packages/PlatformMac/Sources/PlatformMac/MacPlatform.swift
+          swift test --package-path packages/PlatformMac --scratch-path "$RUNNER_TEMP/wallet-platformmac-build" --jobs 2 --filter MacShaderLibraryTests 2>&1 | tee "$RUNNER_TEMP/wallet-native-test.log"
+          grep -E 'testMissingShaderFunctionIsUnavailable.*passed' "$RUNNER_TEMP/wallet-native-test.log"
