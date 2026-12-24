@@ -9,7 +9,7 @@ jobs:
   proof:
     if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/loom-cmo-proof-ci' && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -168,7 +168,7 @@ jobs:
           lib=$(cargo rustc --release --locked --lib --crate-type cdylib --features "$features" --message-format=json-render-diagnostics -- -C 'link-arg=-Wl,-soname,libloom_gpui.so' | python3 ../desktop/package-library.py libloom_gpui.so)
           test -s "$lib/libloom_gpui.so"
           sha256sum "$lib/libloom_gpui.so" | tee "$e/rust.sha256"
-      - name: Two clean Swift builds and baseline renderer gate
+      - name: Clean Swift build A and baseline renderer gate
         timeout-minutes: 38
         shell: bash
         working-directory: source/Devkit/desktop
@@ -176,41 +176,82 @@ jobs:
           set -euo pipefail
           e="$RUNNER_TEMP/cmo-evidence"
           case "$RUNNER_TEMP" in *' '*) exit 1;; esac
-          test ! -e "$RUNNER_TEMP/cmo-A-build" && test ! -e "$RUNNER_TEMP/cmo-B-build"
-          for v in A B; do
-            build="$RUNNER_TEMP/cmo-$v-build"
-            flags="--scratch-path $build -v"
-            if [[ "$v" == B ]]; then flags+=" -Xswiftc -cross-module-optimization"; fi
-            printf 'LOOM_SWIFT_FLAGS=%s\n' "$flags" | tee "$e/$v-flags.txt"
-            env LOOM_SWIFT_FLAGS="$flags" /usr/bin/time -f 'wall_seconds=%e max_rss_kib=%M' -o "$e/$v-build-time.txt" ./package.sh > "$RUNNER_TEMP/cmo-$v-build.log" 2>&1 || { tail -n 200 "$RUNNER_TEMP/cmo-$v-build.log"; exit 1; }
-            grep -m2 'swift-frontend' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/$v-compiler-sample.txt"
-            if [[ "$v" == A ]]; then
-              if grep -q -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log"; then exit 1; fi
-            else
-              grep -m2 -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/B-cmo-sample.txt"
-            fi
-            pkg="$RUNNER_TEMP/cmo-$v"
-            test ! -e "$pkg"
-            test -x dist/LoomDesktop/LoomDesktop
-            mv dist/LoomDesktop "$pkg"
-            rm -f dist/LoomDesktop.tar.gz
-            test "$(sha256sum "$pkg/libloom_gpui.so" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$e/rust.sha256")"
-            stat -c '%s' "$pkg/LoomDesktop" > "$e/$v-binary-bytes.txt"
-            sha256sum "$pkg/LoomDesktop" > "$e/$v-binary.sha256"
-            cat "$e/$v-build-time.txt" "$e/$v-binary-bytes.txt"
-            (cd "$RUNNER_TEMP/cmo-input"; sha256sum -c "$e/fixtures.sha256" >/dev/null)
-            if [[ "$v" == A ]]; then
-              (
-                cd "$pkg"
-                xvfb-run -a -s '-screen 0 1920x1440x24' timeout 120s ./LoomDesktop --bench media-grid-fling --frames 12 --json "$e/A-first-smoke.json"
-                root="$RUNNER_TEMP/cmo-input/settings.root"
-                xvfb-run -a -s '-screen 0 1920x1440x24' timeout 60s ./LoomDesktop "$root/fixtures/settings.root.loom" --fixture --theme "$root/assets/theme/themes.json:Day" --shot "$e/A-first-shot.png"
-              )
-              python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["frames"]==j["painted"]==12,j' "$e/A-first-smoke.json"
-              test -s "$e/A-first-shot.png"
-            fi
-            if [[ "$v" == A && "$build" == "$RUNNER_TEMP/cmo-A-build" ]]; then rm -rf -- "$build"; fi
-          done
+          v=A
+          test ! -e "$RUNNER_TEMP/cmo-$v-build"
+          build="$RUNNER_TEMP/cmo-$v-build"
+          flags="--scratch-path $build -v"
+          if [[ "$v" == B ]]; then flags+=" -Xswiftc -cross-module-optimization"; fi
+          printf 'LOOM_SWIFT_FLAGS=%s\n' "$flags" | tee "$e/$v-flags.txt"
+          env LOOM_SWIFT_FLAGS="$flags" /usr/bin/time -f 'wall_seconds=%e max_rss_kib=%M' -o "$e/$v-build-time.txt" ./package.sh > "$RUNNER_TEMP/cmo-$v-build.log" 2>&1 || { tail -n 200 "$RUNNER_TEMP/cmo-$v-build.log"; exit 1; }
+          grep -m2 'swift-frontend' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/$v-compiler-sample.txt"
+          if [[ "$v" == A ]]; then
+            if grep -q -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log"; then exit 1; fi
+          else
+            grep -m2 -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/B-cmo-sample.txt"
+          fi
+          pkg="$RUNNER_TEMP/cmo-$v"
+          test ! -e "$pkg"
+          test -x dist/LoomDesktop/LoomDesktop
+          mv dist/LoomDesktop "$pkg"
+          rm -f dist/LoomDesktop.tar.gz
+          test "$(sha256sum "$pkg/libloom_gpui.so" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$e/rust.sha256")"
+          stat -c '%s' "$pkg/LoomDesktop" > "$e/$v-binary-bytes.txt"
+          sha256sum "$pkg/LoomDesktop" > "$e/$v-binary.sha256"
+          cat "$e/$v-build-time.txt" "$e/$v-binary-bytes.txt"
+          (cd "$RUNNER_TEMP/cmo-input"; sha256sum -c "$e/fixtures.sha256" >/dev/null)
+          if [[ "$v" == A ]]; then
+            (
+              cd "$pkg"
+              xvfb-run -a -s '-screen 0 1920x1440x24' timeout 120s ./LoomDesktop --bench media-grid-fling --frames 12 --json "$e/A-first-smoke.json"
+              root="$RUNNER_TEMP/cmo-input/settings.root"
+              xvfb-run -a -s '-screen 0 1920x1440x24' timeout 60s ./LoomDesktop "$root/fixtures/settings.root.loom" --fixture --theme "$root/assets/theme/themes.json:Day" --shot "$e/A-first-shot.png"
+            )
+            python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["frames"]==j["painted"]==12,j' "$e/A-first-smoke.json"
+            test -s "$e/A-first-shot.png"
+          fi
+          if [[ "$v" == A && "$build" == "$RUNNER_TEMP/cmo-A-build" ]]; then rm -rf -- "$build"; fi
+      - name: Clean Swift build B and linked Rust equality
+        timeout-minutes: 55
+        shell: bash
+        working-directory: source/Devkit/desktop
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/cmo-evidence"
+          case "$RUNNER_TEMP" in *' '*) exit 1;; esac
+          v=B
+          test ! -e "$RUNNER_TEMP/cmo-$v-build"
+          build="$RUNNER_TEMP/cmo-$v-build"
+          flags="--scratch-path $build -v"
+          if [[ "$v" == B ]]; then flags+=" -Xswiftc -cross-module-optimization"; fi
+          printf 'LOOM_SWIFT_FLAGS=%s\n' "$flags" | tee "$e/$v-flags.txt"
+          env LOOM_SWIFT_FLAGS="$flags" /usr/bin/time -f 'wall_seconds=%e max_rss_kib=%M' -o "$e/$v-build-time.txt" ./package.sh > "$RUNNER_TEMP/cmo-$v-build.log" 2>&1 || { tail -n 200 "$RUNNER_TEMP/cmo-$v-build.log"; exit 1; }
+          grep -m2 'swift-frontend' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/$v-compiler-sample.txt"
+          if [[ "$v" == A ]]; then
+            if grep -q -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log"; then exit 1; fi
+          else
+            grep -m2 -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/B-cmo-sample.txt"
+          fi
+          pkg="$RUNNER_TEMP/cmo-$v"
+          test ! -e "$pkg"
+          test -x dist/LoomDesktop/LoomDesktop
+          mv dist/LoomDesktop "$pkg"
+          rm -f dist/LoomDesktop.tar.gz
+          test "$(sha256sum "$pkg/libloom_gpui.so" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$e/rust.sha256")"
+          stat -c '%s' "$pkg/LoomDesktop" > "$e/$v-binary-bytes.txt"
+          sha256sum "$pkg/LoomDesktop" > "$e/$v-binary.sha256"
+          cat "$e/$v-build-time.txt" "$e/$v-binary-bytes.txt"
+          (cd "$RUNNER_TEMP/cmo-input"; sha256sum -c "$e/fixtures.sha256" >/dev/null)
+          if [[ "$v" == A ]]; then
+            (
+              cd "$pkg"
+              xvfb-run -a -s '-screen 0 1920x1440x24' timeout 120s ./LoomDesktop --bench media-grid-fling --frames 12 --json "$e/A-first-smoke.json"
+              root="$RUNNER_TEMP/cmo-input/settings.root"
+              xvfb-run -a -s '-screen 0 1920x1440x24' timeout 60s ./LoomDesktop "$root/fixtures/settings.root.loom" --fixture --theme "$root/assets/theme/themes.json:Day" --shot "$e/A-first-shot.png"
+            )
+            python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["frames"]==j["painted"]==12,j' "$e/A-first-smoke.json"
+            test -s "$e/A-first-shot.png"
+          fi
+          if [[ "$v" == A && "$build" == "$RUNNER_TEMP/cmo-A-build" ]]; then rm -rf -- "$build"; fi
           cmp "$RUNNER_TEMP/cmo-A/libloom_gpui.so" "$RUNNER_TEMP/cmo-B/libloom_gpui.so"
           df -h "$RUNNER_TEMP"
       - name: Same-page pixels and existing desktop regression scripts
