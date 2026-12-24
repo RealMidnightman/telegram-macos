@@ -1,0 +1,83 @@
+name: TelegramIconsTheme cross-platform proof
+on:
+  push:
+    branches: [midnight/telegram-icons-theme-proof-ci]
+    paths: [.github/workflows/telegram-icons-theme-proof.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/telegram-icons-theme-proof-ci' && github.event_name == 'push' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: 2aef8245c8bf724b44696c3b70e014b6720dc2be
+          path: source
+          persist-credentials: false
+          submodules: false
+          sparse-checkout: |
+            packages/TelegramIconsTheme
+            tools/test-linux-parsers
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Verify source and original full package on Windows
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 2aef8245c8bf724b44696c3b70e014b6720dc2be
+          swift --version
+          swift build --package-path packages/TelegramIconsTheme
+          swift test --package-path packages/TelegramIconsTheme 2>&1 | tee "$RUNNER_TEMP/icons-original.log"
+          grep -Eq 'Executed 4 tests, with 0 failures' "$RUNNER_TEMP/icons-original.log"
+      - name: Verify original full package on Linux
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 2aef8245c8bf724b44696c3b70e014b6720dc2be
+          docker pull --quiet "$SWIFT_IMAGE"
+          prefix=(docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD" "$SWIFT_IMAGE")
+          "${prefix[@]}" swift --version
+          "${prefix[@]}" swift build --package-path packages/TelegramIconsTheme
+          "${prefix[@]}" swift test --package-path packages/TelegramIconsTheme 2>&1 | tee "$RUNNER_TEMP/icons-original.log"
+          grep -Eq 'Executed 4 tests, with 0 failures' "$RUNNER_TEMP/icons-original.log"
+      - name: Enable the existing four-test suite in the existing shared runner
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib
+          p=pathlib.Path("tools/test-linux-parsers")
+          before=p.read_bytes()
+          nl=b"\r\n" if b"\r\n" in before else b"\n"
+          marker=nl+b"]"+nl+nl+b"OPTIMIZED = "
+          assert before.count(marker)==1
+          entry=b'    {"package": "TelegramIconsTheme", "suite": "TelegramIconsThemeTests", "submodules": []},'
+          assert b"TelegramIconsThemeTests" not in before
+          p.write_bytes(before.replace(marker,nl+entry+marker,1))
+          PY
+          git diff --check
+          git diff --stat
+          git diff -- tools/test-linux-parsers
+          test "$(git diff --name-only)" = tools/test-linux-parsers
+          test "$(git diff --numstat | awk '{print $1, $2}')" = '1 0'
+          if [[ "${RUNNER_OS}" == Windows ]]; then
+            python tools/test-linux-parsers TelegramIconsThemeTests 2>&1 | tee "$RUNNER_TEMP/icons-suite.log"
+          else
+            python3 tools/test-linux-parsers TelegramIconsThemeTests --prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE" 2>&1 | tee "$RUNNER_TEMP/icons-suite.log"
+          fi
+          grep -Eq '\| TelegramIconsThemeTests \| TelegramIconsTheme \| 4 \| [0-9]+ \| passed \|' "$RUNNER_TEMP/icons-suite.log"
