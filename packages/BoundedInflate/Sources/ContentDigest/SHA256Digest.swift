@@ -17,7 +17,9 @@ public struct SHA256Digest {
     private var context: CC_SHA256_CTX = { var context = CC_SHA256_CTX(); CC_SHA256_Init(&context); return context }()
     #endif
     private var state = SHA256Digest.initialState
+    #if canImport(CommonCrypto)
     private var schedule = [UInt32](repeating: 0, count: 64)
+    #endif
     private var pending: [UInt8] = []
     private var length: UInt64 = 0
 
@@ -88,7 +90,6 @@ public struct SHA256Digest {
         _ = memset_s(&context, MemoryLayout<CC_SHA256_CTX>.size, 0, MemoryLayout<CC_SHA256_CTX>.size)
         #else
         Self.clear(&state)
-        Self.clear(&schedule)
         Self.clear(&pending)
         #endif
         self = SHA256Digest()
@@ -121,31 +122,103 @@ public struct SHA256Digest {
 
     private static func rotateRight(_ value: UInt32, _ count: UInt32) -> UInt32 { value &>> count | value &<< (32 &- count) }
 
+    #if !canImport(CommonCrypto)
+    @inline(__always)
+    private static func expand(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: UInt32) -> UInt32 {
+        let first = rotateRight(b, 7) ^ rotateRight(b, 18) ^ b >> 3
+        let second = rotateRight(d, 17) ^ rotateRight(d, 19) ^ d >> 10
+        return a &+ first &+ c &+ second
+    }
+
+    @inline(__always)
+    private static func round(_ a: UInt32, _ b: UInt32, _ c: UInt32, _ d: inout UInt32,
+                              _ e: UInt32, _ f: UInt32, _ g: UInt32, _ h: inout UInt32, _ word: UInt32, _ k: UInt32) {
+        let mixedE = rotateRight(e, 6) ^ rotateRight(e, 11) ^ rotateRight(e, 25)
+        let choice = (e & f) ^ (~e & g)
+        let first = h &+ mixedE &+ choice &+ k &+ word
+        let mixedA = rotateRight(a, 2) ^ rotateRight(a, 13) ^ rotateRight(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        d &+= first
+        h = first &+ mixedA &+ majority
+    }
+
+    @inline(__always)
+    private static func word(_ bytes: [UInt8], _ pos: Int) -> UInt32 {
+        UInt32(bytes[pos]) << 24 | UInt32(bytes[pos + 1]) << 16 |
+            UInt32(bytes[pos + 2]) << 8 | UInt32(bytes[pos + 3])
+    }
+
     private mutating func compress(_ bytes: [UInt8], from start: Int, blocks: Int) {
         let constants = Self.roundConstants
         for block in 0..<blocks {
             let offset = start + block * Self.blockBytes
-            for index in 0..<16 {
-                let position = offset + index * 4
-                schedule[index] = UInt32(bytes[position]) << 24 | UInt32(bytes[position + 1]) << 16 |
-                    UInt32(bytes[position + 2]) << 8 | UInt32(bytes[position + 3])
-            }
-            for index in 16..<64 {
-                let early = schedule[index - 15]
-                let late = schedule[index - 2]
-                let first = Self.rotateRight(early, 7) ^ Self.rotateRight(early, 18) ^ early >> 3
-                let second = Self.rotateRight(late, 17) ^ Self.rotateRight(late, 19) ^ late >> 10
-                schedule[index] = schedule[index - 16] &+ first &+ schedule[index - 7] &+ second
-            }
+            var w0 = Self.word(bytes, offset + 0)
+            var w1 = Self.word(bytes, offset + 4)
+            var w2 = Self.word(bytes, offset + 8)
+            var w3 = Self.word(bytes, offset + 12)
+            var w4 = Self.word(bytes, offset + 16)
+            var w5 = Self.word(bytes, offset + 20)
+            var w6 = Self.word(bytes, offset + 24)
+            var w7 = Self.word(bytes, offset + 28)
+            var w8 = Self.word(bytes, offset + 32)
+            var w9 = Self.word(bytes, offset + 36)
+            var w10 = Self.word(bytes, offset + 40)
+            var w11 = Self.word(bytes, offset + 44)
+            var w12 = Self.word(bytes, offset + 48)
+            var w13 = Self.word(bytes, offset + 52)
+            var w14 = Self.word(bytes, offset + 56)
+            var w15 = Self.word(bytes, offset + 60)
             var a = state[0], b = state[1], c = state[2], d = state[3]
             var e = state[4], f = state[5], g = state[6], h = state[7]
-            for index in 0..<64 {
-                let mixedE = Self.rotateRight(e, 6) ^ Self.rotateRight(e, 11) ^ Self.rotateRight(e, 25)
-                let choice = (e & f) ^ (~e & g)
-                let first = h &+ mixedE &+ choice &+ constants[index] &+ schedule[index]
-                let mixedA = Self.rotateRight(a, 2) ^ Self.rotateRight(a, 13) ^ Self.rotateRight(a, 22)
-                let majority = (a & b) ^ (a & c) ^ (b & c)
-                (h, g, f, e, d, c, b, a) = (g, f, e, d &+ first, c, b, a, first &+ mixedA &+ majority)
+            Self.round(a, b, c, &d, e, f, g, &h, w0, constants[0])
+            Self.round(h, a, b, &c, d, e, f, &g, w1, constants[1])
+            Self.round(g, h, a, &b, c, d, e, &f, w2, constants[2])
+            Self.round(f, g, h, &a, b, c, d, &e, w3, constants[3])
+            Self.round(e, f, g, &h, a, b, c, &d, w4, constants[4])
+            Self.round(d, e, f, &g, h, a, b, &c, w5, constants[5])
+            Self.round(c, d, e, &f, g, h, a, &b, w6, constants[6])
+            Self.round(b, c, d, &e, f, g, h, &a, w7, constants[7])
+            Self.round(a, b, c, &d, e, f, g, &h, w8, constants[8])
+            Self.round(h, a, b, &c, d, e, f, &g, w9, constants[9])
+            Self.round(g, h, a, &b, c, d, e, &f, w10, constants[10])
+            Self.round(f, g, h, &a, b, c, d, &e, w11, constants[11])
+            Self.round(e, f, g, &h, a, b, c, &d, w12, constants[12])
+            Self.round(d, e, f, &g, h, a, b, &c, w13, constants[13])
+            Self.round(c, d, e, &f, g, h, a, &b, w14, constants[14])
+            Self.round(b, c, d, &e, f, g, h, &a, w15, constants[15])
+            for base in stride(from: 16, to: 64, by: 16) {
+                w0 = Self.expand(w0, w1, w9, w14)
+                Self.round(a, b, c, &d, e, f, g, &h, w0, constants[base])
+                w1 = Self.expand(w1, w2, w10, w15)
+                Self.round(h, a, b, &c, d, e, f, &g, w1, constants[base + 1])
+                w2 = Self.expand(w2, w3, w11, w0)
+                Self.round(g, h, a, &b, c, d, e, &f, w2, constants[base + 2])
+                w3 = Self.expand(w3, w4, w12, w1)
+                Self.round(f, g, h, &a, b, c, d, &e, w3, constants[base + 3])
+                w4 = Self.expand(w4, w5, w13, w2)
+                Self.round(e, f, g, &h, a, b, c, &d, w4, constants[base + 4])
+                w5 = Self.expand(w5, w6, w14, w3)
+                Self.round(d, e, f, &g, h, a, b, &c, w5, constants[base + 5])
+                w6 = Self.expand(w6, w7, w15, w4)
+                Self.round(c, d, e, &f, g, h, a, &b, w6, constants[base + 6])
+                w7 = Self.expand(w7, w8, w0, w5)
+                Self.round(b, c, d, &e, f, g, h, &a, w7, constants[base + 7])
+                w8 = Self.expand(w8, w9, w1, w6)
+                Self.round(a, b, c, &d, e, f, g, &h, w8, constants[base + 8])
+                w9 = Self.expand(w9, w10, w2, w7)
+                Self.round(h, a, b, &c, d, e, f, &g, w9, constants[base + 9])
+                w10 = Self.expand(w10, w11, w3, w8)
+                Self.round(g, h, a, &b, c, d, e, &f, w10, constants[base + 10])
+                w11 = Self.expand(w11, w12, w4, w9)
+                Self.round(f, g, h, &a, b, c, d, &e, w11, constants[base + 11])
+                w12 = Self.expand(w12, w13, w5, w10)
+                Self.round(e, f, g, &h, a, b, c, &d, w12, constants[base + 12])
+                w13 = Self.expand(w13, w14, w6, w11)
+                Self.round(d, e, f, &g, h, a, b, &c, w13, constants[base + 13])
+                w14 = Self.expand(w14, w15, w7, w12)
+                Self.round(c, d, e, &f, g, h, a, &b, w14, constants[base + 14])
+                w15 = Self.expand(w15, w0, w8, w13)
+                Self.round(b, c, d, &e, f, g, h, &a, w15, constants[base + 15])
             }
             state[0] &+= a
             state[1] &+= b
@@ -157,4 +230,5 @@ public struct SHA256Digest {
             state[7] &+= h
         }
     }
+    #endif
 }
