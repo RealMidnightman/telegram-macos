@@ -1,0 +1,124 @@
+name: Loom native feasibility probe
+on:
+  push:
+    branches: [midnight/loom-mac-native-preflight]
+    paths: [.github/workflows/loom-mac-native-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/loom-mac-native-preflight' && github.event_name == 'push' }}
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 5c73e980379abae41911dde6b724ae33b0ab2cfb
+          sparse-checkout: |
+            Sources/LoomBenchSupport/Counters.swift
+            Sources/LoomBenchSupport/DarwinCounters.swift
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Native feasibility (not a Loom benchmark)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcrun swiftc --version
+          test "$(git rev-parse HEAD)" = 5c73e980379abae41911dde6b724ae33b0ab2cfb
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import Foundation
+          import AppKit
+          import CoreGraphics
+          import QuartzCore
+          import Metal
+          func require(_ ok: Bool, _ label: String) {
+              print("\(label)=\(ok ? "PASS" : "FAIL")")
+              if !ok { exit(1) }
+          }
+          guard let a = LoomBenchCounters.process(), let at = LoomBenchCounters.counters() else {
+              require(false, "counter_api")
+              exit(1)
+          }
+          var checksum = UInt64(1)
+          for i in 1...1_000_000 {
+              checksum = (checksum ^ UInt64(i)) &* 1_099_511_628_211
+          }
+          print("checksum=\(checksum)")
+          guard let b = LoomBenchCounters.process(), let bt = LoomBenchCounters.counters() else {
+              require(false, "counter_api_after")
+              exit(1)
+          }
+          print("process_before=\(a.instructions), process_after=\(b.instructions)")
+          print("thread_before=\(at.instructions), thread_after=\(bt.instructions)")
+          require(b.instructions > a.instructions && b.cycles > a.cycles, "process_counters")
+          require(bt.instructions > at.instructions && bt.cycles > at.cycles, "thread_counters")
+          guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+              require(false, "metal_device")
+              exit(1)
+          }
+          print("metal_device=\(device.name)")
+          let app = NSApplication.shared
+          app.setActivationPolicy(.accessory)
+          app.finishLaunching()
+          require(!NSScreen.screens.isEmpty, "windowserver_screen")
+          let rect = NSRect(x: 0, y: 0, width: 64, height: 64)
+          let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+          window.isReleasedWhenClosed = false
+          let view = NSView(frame: rect)
+          view.wantsLayer = true
+          let root = CALayer()
+          root.frame = rect
+          root.backgroundColor = NSColor(red: 1, green: 0, blue: 0, alpha: 1).cgColor
+          view.layer = root
+          window.contentView = view
+          window.orderFrontRegardless()
+          CATransaction.flush()
+          RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+          require(window.isVisible && window.windowNumber > 0, "ca_window")
+          var pixel = [UInt8](repeating: 0, count: 4)
+          let colorOK = pixel.withUnsafeMutableBytes { p -> Bool in
+              guard let ctx = CGContext(data: p.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                  bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+              root.render(in: ctx)
+              return p[0] > 240 && p[1] < 16 && p[2] < 16 && p[3] > 240
+          }
+          require(colorOK, "ca_pixels")
+          let metal = CAMetalLayer()
+          metal.frame = rect
+          metal.device = device
+          metal.pixelFormat = .bgra8Unorm
+          metal.drawableSize = CGSize(width: 64, height: 64)
+          metal.allowsNextDrawableTimeout = true
+          root.addSublayer(metal)
+          CATransaction.flush()
+          RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+          guard let drawable = metal.nextDrawable(), let command = queue.makeCommandBuffer() else {
+              require(false, "metal_drawable")
+              exit(1)
+          }
+          let pass = MTLRenderPassDescriptor()
+          pass.colorAttachments[0].texture = drawable.texture
+          pass.colorAttachments[0].loadAction = .clear
+          pass.colorAttachments[0].storeAction = .store
+          pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
+          guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
+              require(false, "metal_encoder")
+              exit(1)
+          }
+          encoder.endEncoding()
+          command.present(drawable)
+          command.commit()
+          command.waitUntilCompleted()
+          require(command.status == .completed, "metal_draw_and_present")
+          window.close()
+          print("NATIVE_FEASIBILITY_ONLY=PASS")
+          SWIFT
+          xcrun swiftc -swift-version 5 -D LOOM_BENCH -package-name Loom -O \
+            Sources/LoomBenchSupport/Counters.swift Sources/LoomBenchSupport/DarwinCounters.swift \
+            "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/loom-native-probe"
+          "$RUNNER_TEMP/loom-native-probe"
