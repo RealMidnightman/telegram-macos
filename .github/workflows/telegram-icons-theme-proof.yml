@@ -1,13 +1,13 @@
-name: TelegramIconsTheme cross-platform proof
+name: BoundedMemory cross-platform proof
 on:
   push:
-    branches: [midnight/telegram-icons-theme-proof-ci]
+    branches: [midnight/bounded-memory-proof-ci]
     paths: [.github/workflows/telegram-icons-theme-proof.yml]
 permissions:
   contents: read
 jobs:
   test:
-    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/telegram-icons-theme-proof-ci' && github.event_name == 'push' }}
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/bounded-memory-proof-ci' && github.event_name == 'push' }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,12 +24,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: TelegramMessenger/telegram-macos
-          ref: 2aef8245c8bf724b44696c3b70e014b6720dc2be
+          ref: 9e977f73e2d12230d86c5603ba268034e6b862be
           path: source
           persist-credentials: false
           submodules: false
           sparse-checkout: |
-            packages/TelegramIconsTheme
+            packages/BoundedInflate
             tools/test-linux-parsers
       - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
         if: runner.os == 'Windows'
@@ -40,23 +40,23 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 2aef8245c8bf724b44696c3b70e014b6720dc2be
+          test "$(git rev-parse HEAD)" = 9e977f73e2d12230d86c5603ba268034e6b862be
           swift --version
-          swift build --package-path packages/TelegramIconsTheme
-          swift test --package-path packages/TelegramIconsTheme 2>&1 | tee "$RUNNER_TEMP/icons-original.log"
-          grep -Eq 'Executed 4 tests, with 0 failures' "$RUNNER_TEMP/icons-original.log"
+          swift build --package-path packages/BoundedInflate
+          swift test --package-path packages/BoundedInflate --filter BoundedMemoryTests 2>&1 | tee "$RUNNER_TEMP/bounded-memory-original.log"
+          grep -Eq 'Executed 3 tests, with 0 failures' "$RUNNER_TEMP/bounded-memory-original.log"
       - name: Verify original full package on Linux
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 2aef8245c8bf724b44696c3b70e014b6720dc2be
+          test "$(git rev-parse HEAD)" = 9e977f73e2d12230d86c5603ba268034e6b862be
           docker pull --quiet "$SWIFT_IMAGE"
           prefix=(docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD" "$SWIFT_IMAGE")
           "${prefix[@]}" swift --version
-          "${prefix[@]}" swift build --package-path packages/TelegramIconsTheme
-          "${prefix[@]}" swift test --package-path packages/TelegramIconsTheme 2>&1 | tee "$RUNNER_TEMP/icons-original.log"
-          grep -Eq 'Executed 4 tests, with 0 failures' "$RUNNER_TEMP/icons-original.log"
-      - name: Enable the existing four-test suite in the existing shared runner
+          "${prefix[@]}" swift build --package-path packages/BoundedInflate
+          "${prefix[@]}" swift test --package-path packages/BoundedInflate --filter BoundedMemoryTests 2>&1 | tee "$RUNNER_TEMP/bounded-memory-original.log"
+          grep -Eq 'Executed 3 tests, with 0 failures' "$RUNNER_TEMP/bounded-memory-original.log"
+      - name: Enable the existing three-test portable suite in the existing shared runner
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -66,8 +66,8 @@ jobs:
           nl=b"\r\n" if b"\r\n" in before else b"\n"
           marker=nl+b"]"+nl+nl+b"OPTIMIZED = "
           assert before.count(marker)==1
-          entry=b'    {"package": "TelegramIconsTheme", "suite": "TelegramIconsThemeTests", "submodules": []},'
-          assert b"TelegramIconsThemeTests" not in before
+          entry=b'    {"package": "BoundedInflate", "suite": "BoundedMemoryTests", "submodules": []},'
+          assert b"BoundedMemoryTests" not in before
           p.write_bytes(before.replace(marker,nl+entry+marker,1))
           PY
           git diff --check
@@ -76,8 +76,8 @@ jobs:
           test "$(git diff --name-only)" = tools/test-linux-parsers
           test "$(git diff --numstat | awk '{print $1, $2}')" = '1 0'
           if [[ "${RUNNER_OS}" == Windows ]]; then
-            python tools/test-linux-parsers TelegramIconsThemeTests 2>&1 | tee "$RUNNER_TEMP/icons-suite.log"
+            python tools/test-linux-parsers BoundedMemoryTests 2>&1 | tee "$RUNNER_TEMP/bounded-memory-suite.log"
           else
-            python3 tools/test-linux-parsers TelegramIconsThemeTests --prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE" 2>&1 | tee "$RUNNER_TEMP/icons-suite.log"
+            python3 tools/test-linux-parsers BoundedMemoryTests --prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE" 2>&1 | tee "$RUNNER_TEMP/bounded-memory-suite.log"
           fi
-          grep -Eq '\| TelegramIconsThemeTests \| TelegramIconsTheme \| 4 \| [0-9]+ \| passed \|' "$RUNNER_TEMP/icons-suite.log"
+          grep -Eq '\| BoundedMemoryTests \| BoundedMemory \| 3 \| [0-9]+ \| passed \|' "$RUNNER_TEMP/bounded-memory-suite.log"
