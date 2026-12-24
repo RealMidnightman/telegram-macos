@@ -1,0 +1,262 @@
+name: LoomDesktop Windows package 3d7ffd5 (public-runner logs)
+on:
+  push:
+    branches: [midnight/loom-windows-package]
+    paths: ['.github/workflows/loom-windows-package.yml']
+permissions:
+  contents: read
+concurrency:
+  group: loom-windows-package
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.ref == 'refs/heads/midnight/loom-windows-package' && github.event_name == 'push' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LOOM_PIN: 3d7ffd588a215ef7db757c81d0974f3305e7467c
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - name: Checkout public upstream exact pinned source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 3d7ffd588a215ef7db757c81d0974f3305e7467c
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify upstream source, official packaging script and dependency setup
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LOOM_PIN"
+          test -z "$(git status --porcelain)"
+          printf '%s  %s\n' caebcf816d49801cce6f68ecb681a90f217405f1f5b05ff16f3ade1a5b6c6124 Devkit/desktop/package.sh 2a57a6a557feb7e1d337856877d0c3d544bc4d7795c0e34fd20151a91f91d70c .github/actions/setup-ffmpeg/action.yml | sha256sum -c -
+          echo "Upstream source $LOOM_PIN; official package.sh and FFmpeg setup exact hashes verified."
+      - name: Official pinned Loom FFmpeg dependency action
+        uses: ./source/.github/actions/setup-ffmpeg
+        timeout-minutes: 8
+      - name: Official xplat Windows Swift setup (pinned action commit)
+        uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        timeout-minutes: 12
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+          source: swift.org
+          cache: 'false'
+          update-sdk-modules: 'false'
+      - name: Check toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version | tee swift-version.log
+          grep -Fq 'Swift version 6.2.3' swift-version.log
+          (cd source/Devkit/gpui && cargo --version && rustc --version)
+          python3 --version
+          ffmpeg -version
+      - name: Run upstream packaging script without build flags changes
+        shell: bash
+        working-directory: source/Devkit/desktop
+        timeout-minutes: 45
+        run: ./package.sh
+      - name: Record exact package provenance, capped artifact and optional verified symbols
+        env:
+          PROOF: ${{ runner.temp }}/loom-desktop-proof
+        shell: bash
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          git -C source diff --exit-code
+          git -C source diff --cached --exit-code
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import uuid
+          import zipfile
+          from pathlib import Path, PureWindowsPath
+          
+          CAP = 150 * 1024 * 1024
+          RAW_CAP = 1024 * 1024 * 1024
+          PIN = "3d7ffd588a215ef7db757c81d0974f3305e7467c"
+          source = Path("source").resolve()
+          package = source / "Devkit" / "desktop" / "dist" / "LoomDesktop"
+          proof = Path(os.environ["PROOF"]).resolve()
+          proof.mkdir(parents=True, exist_ok=False)
+          
+          def digest(path):
+              with path.open("rb") as f:
+                  return hashlib.file_digest(f, "sha256").hexdigest()
+          
+          def run(args):
+              return subprocess.check_output(args, text=True, errors="replace", timeout=45).strip()
+          
+          def checked_files(root):
+              result = []
+              for path in sorted(root.rglob("*")):
+                  if path.is_symlink():
+                      raise RuntimeError(f"Unexpected package symlink: {path.relative_to(root)}")
+                  if path.is_file():
+                      if not path.resolve().is_relative_to(root.resolve()):
+                          raise RuntimeError("Unexpected path outside package")
+                      result.append(path)
+              return result
+          
+          def zip_files(dst, files):
+              with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED,
+                                   compresslevel=6, allowZip64=True) as z:
+                  for path, name in files:
+                      z.write(path, name)
+          
+          assert package.is_dir()
+          assert run(["git", "-C", str(source), "rev-parse", "HEAD"]) == PIN
+          files = checked_files(package)
+          manifest = {p.relative_to(package).as_posix(): {"bytes": p.stat().st_size, "sha256": digest(p)} for p in files}
+          required_names = {"loomdesktop.exe", "loom_gpui.dll", "swiftcore.dll", "ffmpeg.exe"}
+          if not files or not required_names.issubset({x.casefold() for x in manifest}):
+              raise RuntimeError("Required packaged EXE, host DLL, Swift or FFmpeg missing")
+          raw_size = sum(x["bytes"] for x in manifest.values())
+          print(f"LoomDesktop package raw bytes={raw_size}; files={len(files)}")
+          print("Executable and DLL payload:")
+          for name, item in manifest.items():
+              if name.lower().endswith((".exe", ".dll")):
+                  print(f"{item['bytes']:>12} {item['sha256']} {name}")
+          (proof / "package-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+          provenance = {
+              "loom_commit": PIN,
+              "workflow_commit": os.environ["GITHUB_SHA"],
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "runner_image": os.environ.get("ImageOS", "windows-latest"),
+              "runner_image_version": os.environ.get("ImageVersion", ""),
+              "swift": run(["swift", "--version"]),
+              "cargo": run(["cargo", "--version"]),
+              "rustc": run(["rustc", "--version"]),
+              "official_package_script_sha256": digest(source / "Devkit" / "desktop" / "package.sh"),
+              "official_ffmpeg_action_sha256": digest(source / ".github" / "actions" / "setup-ffmpeg" / "action.yml"),
+              "swift_setup_action": "compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257",
+              "raw_package_bytes": raw_size,
+              "package_file_count": len(files),
+              "package_manifest_sha256": digest(proof / "package-manifest.json"),
+              "artifact_byte_cap": CAP,
+              "symbol_checks": [],
+          }
+          bundle = proof / "LoomDesktop-Windows.zip"
+          if raw_size <= RAW_CAP:
+              zip_files(bundle, [(p, "LoomDesktop/" + p.relative_to(package).as_posix()) for p in files])
+              provenance["package_zip_bytes"] = bundle.stat().st_size
+              provenance["package_zip_sha256"] = digest(bundle)
+              # Reserve room for bounded manifests, provenance, and upload overhead.
+              if bundle.stat().st_size + (proof / "package-manifest.json").stat().st_size > CAP - 1024 * 1024:
+                  provenance["package_artifact"] = "omitted because compressed package exceeds cap"
+                  bundle.unlink()
+              else:
+                  provenance["package_artifact"] = "included"
+          else:
+              provenance["package_artifact"] = "omitted because raw package exceeds safe compression bound"
+          print(provenance["package_artifact"], provenance.get("package_zip_bytes"), provenance.get("package_zip_sha256"))
+          
+          readobj = shutil.which("llvm-readobj")
+          pdbutil = shutil.which("llvm-pdbutil")
+          print(f"llvm-readobj available={bool(readobj)} llvm-pdbutil available={bool(pdbutil)}")
+          for name in ("LoomDesktop.exe", "loom_gpui.dll"):
+              check = {"binary": name, "section_check": "llvm-readobj unavailable"}
+              if readobj:
+                  try:
+                      section_output = run([readobj, "--sections", str(package / name)])
+                      check = {"binary": name, "section_check": "verified", "debug_sections": [s for s in (".debug_info", ".debug_line", ".debug_abbrev", ".debug_ranges", ".debug_rnglists") if s in section_output]}
+                  except Exception as exc:
+                      check["section_check"] = f"unavailable: {type(exc).__name__}"
+              provenance.setdefault("pe_debug_sections", []).append(check)
+              print(json.dumps(check))
+          def codeview(binary):
+              out = run([readobj, "--coff-debug-directory", str(binary)])
+              age = re.search(r"PDBAge:\s*(0x[0-9a-fA-F]+|\d+)", out)
+              name = re.search(r"PDBFileName:\s*([^\r\n]+)", out)
+              canonical = re.search(r"PDBGUID:\s*\{?([0-9a-fA-F-]{36})\}?", out)
+              raw = re.search(r"PDBGUID:\s*\(([^)]+)\)", out)
+              if not age or not name:
+                  return None
+              if canonical:
+                  guid = uuid.UUID(canonical.group(1))
+              elif raw:
+                  guid = uuid.UUID(bytes_le=bytes.fromhex(raw.group(1)))
+              else:
+                  return None
+              return guid, int(age.group(1), 0), PureWindowsPath(name.group(1).strip()).name
+          
+          def pdb_identity(pdb):
+              out = run([pdbutil, "dump", "-summary", str(pdb)])
+              guid = re.search(r"(?im)^\s*Guid:\s*\{?([0-9a-fA-F-]{36})\}?", out)
+              age = re.search(r"(?im)^\s*Age:\s*(0x[0-9a-fA-F]+|\d+)", out)
+              return (uuid.UUID(guid.group(1)), int(age.group(1), 0)) if guid and age else None
+          
+          symbols = []
+          for filename, build in [("LoomDesktop.exe", source / "Devkit/desktop/.build"),
+                                  ("loom_gpui.dll", source / "Devkit/gpui/target")]:
+              packaged = package / filename
+              check = {"binary": filename, "status": "no matching build-side adjacent PDB"}
+              for binary in sorted(build.rglob(filename)):
+                  if not binary.is_file() or digest(binary) != manifest[filename]["sha256"]:
+                      continue
+                  adjacent = sorted(p for p in binary.parent.glob("*.pdb") if p.is_file())
+                  if not adjacent:
+                      continue
+                  check["existing_adjacent_pdbs"] = [
+                      {"name": p.name, "bytes": p.stat().st_size} for p in adjacent]
+                  if not readobj or not pdbutil:
+                      check["status"] = "adjacent PDB exists; verification tools unavailable; not included"
+                      continue
+                  try:
+                      cv = codeview(packaged)
+                      if not cv:
+                          check["status"] = "PE CodeView GUID/age unavailable; not included"
+                          continue
+                      guid, age, name = cv
+                      match = next((p for p in adjacent if p.name.lower() == name.lower()), None)
+                      if match is None or pdb_identity(match) != (guid, age):
+                          check["status"] = "no exact CodeView GUID/age match; not included"
+                          continue
+                      check.update(status="verified CodeView GUID/age", guid=str(guid), age=age,
+                                   bytes=match.stat().st_size, sha256=digest(match), pdb=match.name)
+                      if bundle.exists():
+                          symbols.append((match, filename + "/" + match.name, check))
+                      break
+                  except Exception as exc:
+                      check["status"] = f"verification unavailable: {type(exc).__name__}; not included"
+              provenance["symbol_checks"].append(check)
+              print(json.dumps(check))
+          if symbols:
+              symzip = proof / "verified-symbols.zip"
+              if sum(p.stat().st_size for p, _, _ in symbols) <= RAW_CAP:
+                  zip_files(symzip, [(p, n) for p, n, _ in symbols])
+                  total = sum(p.stat().st_size for p in proof.iterdir() if p.is_file())
+                  if total <= CAP - 1024 * 1024:
+                      provenance["symbols_zip"] = {"bytes": symzip.stat().st_size, "sha256": digest(symzip)}
+                      for _, _, check in symbols:
+                          check["included"] = True
+                  else:
+                      symzip.unlink()
+                      provenance["symbols_zip"] = "omitted because total artifact cap exceeded"
+              else:
+                  provenance["symbols_zip"] = "omitted because raw symbol payload exceeds compression bound"
+          (proof / "provenance.json").write_text(json.dumps(provenance, indent=2, sort_keys=True), encoding="utf-8")
+          total_bytes = sum(p.stat().st_size for p in proof.iterdir() if p.is_file())
+          assert total_bytes <= CAP, f"Artifact exceeds hard maximum: {total_bytes}"
+          print(f"Final upload payload {total_bytes} bytes (maximum {CAP}); 1 day retention requested.")
+          print(json.dumps(provenance, indent=2))
+          PY
+      - name: Upload bounded package or metadata only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        timeout-minutes: 5
+        with:
+          name: LoomDesktop-Windows-3d7ffd5
+          path: ${{ runner.temp }}/loom-desktop-proof/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
