@@ -1,0 +1,130 @@
+name: InlineStickersShare native Windows checkout
+on:
+  push:
+    branches: [midnight/inline-stickers-share-proof-ci]
+    paths: [.github/workflows/inline-stickers-share-proof.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/inline-stickers-share-proof-ci' && github.event_name == 'push' }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.longpaths
+      GIT_CONFIG_VALUE_0: 'true'
+      GIT_CONFIG_KEY_1: 'url.https://github.com/.insteadOf'
+      GIT_CONFIG_VALUE_1: 'git@github.com:'
+    defaults:
+      run:
+        shell: bash
+        working-directory: checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: f59fc235db9d562b229b0201aac487c093f41358
+          persist-credentials: false
+          path: checkout
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Native tools and public sources
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f59fc235db9d562b229b0201aac487c093f41358
+          swift --version
+          rustc --version
+          cargo --version
+          git submodule update --init -- packages/Loom submodules/BuildConfig
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios rev-parse HEAD
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+          git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD
+          git submodule status packages/Loom submodules/BuildConfig
+          engine="$(cygpath -u "$RUNNER_TEMP")/engine"
+          python -B tools/engine/stage.py "$(cygpath -w "$engine")"
+          echo "TELEGRAM_ENGINE=$(cygpath -w "$engine")" >> "$GITHUB_ENV"
+      - name: Baseline ordinary Windows checkout
+        run: |
+          set -euo pipefail
+          p=packages/InlineStickerLayer/Sources/InlineStickersShare/InlineStickersContext.swift
+          git ls-files -s "$p" | grep '^120000 '
+          git config core.symlinks false
+          rm -f "$p"
+          git checkout-index -f -- "$p"
+          test ! -L "$p"
+          test "$(cat "$p" | tr -d '\r')" = ../InlineStickers/InlineStickersContext.swift
+          set +e
+          swift build --package-path packages/InlineStickerLayer --target InlineStickersShare 2>&1 | tee "$RUNNER_TEMP/baseline.log"
+          code=${PIPESTATUS[0]}
+          set -e
+          test "$code" -ne 0
+          grep -Ei 'InlineStickersShare[/\\]+InlineStickersContext\.swift.*error:|error:.*InlineStickersShare[/\\]+InlineStickersContext\.swift' "$RUNNER_TEMP/baseline.log"
+      - name: Apply precise candidate
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('packages/InlineStickerLayer/Package.swift'); s=p.read_text()
+          edits=[('let inlineStickersShare: Target = .target(','''#if os(Windows)
+          let shareExcluded = ["InlineStickersContext.swift"]
+          let sharePlugins: [Target.PluginUsage] = [.plugin(name: "InlineStickersShareSourcePlugin")]
+          let windowsSupportTargets: [Target] = [
+              .executableTarget(name: "InlineStickersShareCopy"),
+              .plugin(name: "InlineStickersShareSourcePlugin", capability: .buildTool(), dependencies: ["InlineStickersShareCopy"]),
+          ]
+          #else
+          let shareExcluded = ["WindowsSourceAnchor.swift"]
+          let sharePlugins: [Target.PluginUsage] = []
+          let windowsSupportTargets: [Target] = []
+          #endif
+
+          let inlineStickersShare: Target = .target('''),('path: "Sources/InlineStickersShare",\n    swiftSettings: [.define("SHARE")])','path: "Sources/InlineStickersShare",\n    exclude: shareExcluded,\n    swiftSettings: [.define("SHARE")],\n    plugins: sharePlugins)'),('    ]\n)\n\n#if os(macOS)','    ] + windowsSupportTargets\n)\n\n#if os(macOS)'),('package.targets = [inlineStickersShare, inlineStickers, inlineStickersTests]','package.targets = [inlineStickersShare, inlineStickers, inlineStickersTests] + windowsSupportTargets')]
+          for before,after in edits:
+              assert s.count(before)==1, before
+              s=s.replace(before,after)
+          p.write_text(s,encoding='utf-8',newline='\n')
+          root=p.parent
+          files={
+              'Sources/InlineStickersShare/WindowsSourceAnchor.swift':'private enum WindowsInlineStickersSourceAnchor {}\n',
+              'Sources/InlineStickersShareCopy/main.swift':'''import Foundation
+          let arguments = CommandLine.arguments
+          precondition(arguments.count == 3)
+          try Data(contentsOf: URL(fileURLWithPath: arguments[1])).write(to: URL(fileURLWithPath: arguments[2]))
+          ''',
+              'Plugins/InlineStickersShareSourcePlugin/plugin.swift':r'''import PackagePlugin
+          @main
+          struct InlineStickersShareSourcePlugin: BuildToolPlugin {
+              func createBuildCommands(context: PluginContext, target: Target) throws -> [Command] {
+                  let source = Path(context.package.directory.string + "\\Sources\\InlineStickers\\InlineStickersContext.swift")
+                  let output = Path(context.pluginWorkDirectory.string + "\\InlineStickersContext.swift")
+                  return [.buildCommand(displayName: "Compile shared inline sticker source", executable: try context.tool(named: "InlineStickersShareCopy").path, arguments: [source.string, output.string], inputFiles: [source], outputFiles: [output])]
+              }
+          }
+          '''}
+          for name,content in files.items():
+              f=root/name; assert not f.exists(); f.parent.mkdir(parents=True,exist_ok=True); f.write_text(content,encoding='utf-8',newline='\n')
+          PY
+          git add -N -- packages/InlineStickerLayer
+          git diff --check
+          git diff -- packages/InlineStickerLayer
+      - name: Build actual share and main targets
+        run: |
+          set -euo pipefail
+          swift build --package-path packages/InlineStickerLayer --target InlineStickersShare
+          python - <<'PY'
+          from pathlib import Path
+          root=Path('packages/InlineStickerLayer')
+          canonical=(root/'Sources/InlineStickers/InlineStickersContext.swift').read_bytes()
+          generated=list((root/'.build').rglob('InlineStickersContext.swift'))
+          assert any(p.read_bytes()==canonical for p in generated), generated
+          print('Generated canonical source matches original bytes')
+          PY
+          swift build --package-path packages/InlineStickerLayer --target InlineStickers
+      - name: Link real engine and run package tests
+        run: |
+          set -euo pipefail
+          (cd "$(cygpath -u "$TELEGRAM_ENGINE")" && cargo build --release --manifest-path native/Cargo.toml)
+          swift test --package-path packages/InlineStickerLayer
