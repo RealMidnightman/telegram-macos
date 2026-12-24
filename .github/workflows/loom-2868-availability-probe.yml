@@ -1,0 +1,114 @@
+name: Loom 2868 macOS availability probe (roxyash report)
+on:
+  push:
+    branches: [midnight/loom-2868-availability-ci]
+    paths: ['.github/workflows/loom-2868-availability-probe.yml']
+permissions:
+  contents: read
+concurrency:
+  group: loom-2868-availability-probe
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.event_name == 'push' && github.ref == 'refs/heads/midnight/loom-2868-availability-ci' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    env:
+      LOOM_PIN: bfe55ff7699fad610b21efb36b97667962fa98c1
+      TABINK_SHA: 8bb1151a22f9c393d187c63180e89365c3d65de228683a768004256428e44505
+    steps:
+      - name: Verify exact upstream source and test only the reported constructor
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcode-select --print-path
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-path
+          cd "$(mktemp -d "${RUNNER_TEMP}/loom-2868.XXXXXX")"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 30 \
+            "https://raw.githubusercontent.com/TelegramMessenger/Loom/${LOOM_PIN}/Sources/LoomUI/TabInk.swift" -o TabInk.swift
+          printf '%s  TabInk.swift\n' "$TABINK_SHA" | shasum -a 256 -c -
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          source = Path("TabInk.swift").read_text()
+          old = "CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)"
+          new = "CGColorSpace(name: CGColorSpace.sRGB).flatMap { CGColor(colorSpace: $0, components: [1, 1, 1, 1]) } ?? CGColor(gray: 1, alpha: 1)"
+          assert source.count(old) == 1
+          assert "@available(macOS 10.14, *)\n    func masks(" in source
+          assert "fill.backgroundColor = " + old in source
+          Path("TabInk-candidate.swift").write_text(source.replace(old, new))
+          print("candidate source sha256:", hashlib.sha256(Path("TabInk-candidate.swift").read_bytes()).hexdigest())
+          for name, expr in [("old", old), ("candidate", new)]:
+              Path(name + ".swift").write_text(
+                  "import QuartzCore\n@available(macOS 10.14, *)\n"
+                  "func maskFill(_ fill: CALayer) {\n    fill.backgroundColor = "
+                  + expr + "\n}\n")
+          PY
+          diff -u TabInk.swift TabInk-candidate.swift || test "$?" -eq 1
+          sdk="$(xcrun --sdk macosx --show-sdk-path)"
+          for target in 10.13 10.14; do
+            if xcrun swiftc -typecheck -sdk "$sdk" -target "x86_64-apple-macosx$target" old.swift > "old-$target.log" 2>&1; then
+              echo "Unexpected baseline typecheck success for $target; no reproduction"
+              exit 1
+            fi
+            cat "old-$target.log"
+            grep -F "init(srgbRed:green:blue:alpha:)" "old-$target.log"
+            grep -F "only available in macOS 10.15" "old-$target.log"
+            xcrun swiftc -typecheck -sdk "$sdk" -target "x86_64-apple-macosx$target" candidate.swift
+            echo "Candidate constructor typechecked for $target"
+          done
+          xcrun swiftc -typecheck -sdk "$sdk" -target x86_64-apple-macosx10.15 old.swift
+          cat > host-equivalence.swift <<'SWIFT'
+          import QuartzCore
+          import Foundation
+          import CoreFoundation
+
+          let old = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+          let space = CGColorSpace(name: CGColorSpace.sRGB)!
+          let candidate = CGColorSpace(name: CGColorSpace.sRGB).flatMap { CGColor(colorSpace: $0, components: [1, 1, 1, 1]) } ?? CGColor(gray: 1, alpha: 1)
+          guard let oldName = old.colorSpace?.name, let newName = candidate.colorSpace?.name,
+                let expectedName = space.name else { fatalError("Missing color-space name") }
+          precondition(CFEqual(oldName, expectedName))
+          precondition(CFEqual(newName, expectedName))
+          precondition(old.colorSpace?.model == candidate.colorSpace?.model)
+          precondition(old.numberOfComponents == candidate.numberOfComponents)
+          precondition(old.components == candidate.components)
+          precondition(old.alpha == candidate.alpha && candidate.alpha == 1)
+          print("Host color equivalence PASS; space=\(String(describing: candidate.colorSpace?.name)) components=\(candidate.components!)")
+
+          func snapshot(_ color: CGColor, maskOpacity: Float) -> Data {
+              let size = 16
+              let context = CGContext(data: nil, width: size, height: size,
+                  bitsPerComponent: 8, bytesPerRow: size * 4, space: space,
+                  bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
+                      CGImageAlphaInfo.premultipliedLast.rawValue)!
+              let bounds = CGRect(x: 0, y: 0, width: CGFloat(size), height: CGFloat(size))
+              context.clear(bounds)
+              let layer = CALayer()
+              layer.frame = bounds
+              layer.backgroundColor = color
+              let mask = CAShapeLayer()
+              mask.frame = bounds
+              mask.path = CGPath(ellipseIn: bounds.insetBy(dx: 4, dy: 4), transform: nil)
+              mask.fillColor = CGColor(gray: 0, alpha: 1)
+              mask.opacity = maskOpacity
+              layer.mask = mask
+              layer.render(in: context)
+              return Data(bytes: context.data!, count: size * size * 4)
+          }
+          for opacity in [Float(1), Float(0.5)] {
+              let a = snapshot(old, maskOpacity: opacity)
+              let b = snapshot(candidate, maskOpacity: opacity)
+              let alpha = stride(from: 3, to: a.count, by: 4).map { a[$0] }
+              precondition(alpha.contains(0), "Mask test must include transparent pixels")
+              if opacity == 1 { precondition(alpha.contains(255), "Opaque mask interior missing") }
+              else { precondition(alpha.contains(where: { $0 > 0 && $0 < 255 }), "Partial alpha missing") }
+              precondition(a == b, "Old/new mask bitmap differs")
+              print("Standalone CALayer mask bitmap equivalence PASS opacity=\(opacity)")
+          }
+          SWIFT
+          xcrun swiftc -sdk "$sdk" -target x86_64-apple-macosx10.15 host-equivalence.swift -o host-equivalence
+          ./host-equivalence
+          echo 'Scope: constructor-only availability and host color/mask probe. Not a full LoomUI build or Telegram bar test. Issue #2868 report/fix suggestion credited to roxyash.'
