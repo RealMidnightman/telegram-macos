@@ -1,0 +1,343 @@
+name: Loom CMO feasibility proof
+on:
+  push:
+    branches: [midnight/loom-cmo-proof-ci]
+    paths: [.github/workflows/loom-cmo-proof.yml]
+permissions:
+  contents: read
+jobs:
+  proof:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/loom-cmo-proof-ci' && github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 5aa81b60a79ace9e66247f7ac45192bd1c2c5a0b
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ceda2d3b25696ade0df7c96591146a5f3db87e7a
+          path: telegram
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            packages/LoomTelegram
+            packages/TelegramTheme
+            packages/ChatListUI
+            packages/ColorPalette
+            packages/SettingsUI
+            packages/PeerInfoUI
+            packages/ChatUI
+            packages/AuthUI
+            packages/BusinessUI
+            packages/WalletUI
+            packages/StoriesUI
+            packages/AIAssistantUI
+            packages/StarsUI
+            Telegram-Mac/packages-integration/hooks
+            Telegram-Mac/en.lproj
+            tools/loom/theme
+      - name: Preflight real software renderer and instruction counters
+        timeout-minutes: 10
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cmo-evidence"
+          e="$RUNNER_TEMP/cmo-evidence"
+          exec > >(tee "$e/preflight.log") 2>&1
+          test "$(git rev-parse HEAD)" = 5aa81b60a79ace9e66247f7ac45192bd1c2c5a0b
+          test "$(git -C ../telegram rev-parse HEAD)" = ceda2d3b25696ade0df7c96591146a5f3db87e7a
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers vulkan-tools pkg-config xvfb xauth ffmpeg valgrind gdb python3-pil imagemagick x11-apps xdotool
+          mapfile -t icds < <(dpkg -L mesa-vulkan-drivers | grep -E '/lvp_icd(\.[^/]+)?\.json$' || true)
+          printf 'ICD candidates: %s\n' "${icds[@]}"
+          test "${#icds[@]}" -eq 1
+          test -r "${icds[0]}"
+          export VK_DRIVER_FILES="${icds[0]}"
+          export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/cmo-runtime"
+          mkdir -m 0700 "$XDG_RUNTIME_DIR"
+          for name in VK_DRIVER_FILES VK_ICD_FILENAMES XDG_RUNTIME_DIR; do echo "$name=${!name}" >> "$GITHUB_ENV"; done
+          xvfb-run -a -s '-screen 0 1920x1440x24' timeout 45s vulkaninfo --summary > "$e/vulkan.log" 2>&1 || { cat "$e/vulkan.log"; exit 1; }
+          cat "$e/vulkan.log"
+          grep -q 'PHYSICAL_DEVICE_TYPE_CPU' "$e/vulkan.log"
+          grep -qiE 'llvmpipe|lavapipe' "$e/vulkan.log"
+          valgrind --version
+          gdb --version | head -n1
+          cat > "$RUNNER_TEMP/cmo-probe.c" <<'C'
+          #include <stdio.h>
+          __attribute__((noinline)) void marker(void) { __asm__ volatile("" ::: "memory"); }
+          int main(void) {
+              volatile unsigned long s=1;
+              marker();
+              for (unsigned long i=1;i<100000;++i) s=(s^i)*1099511628211UL;
+              marker();
+              printf("%lu\n",s);
+              return 0;
+          }
+          C
+          cc -g -O2 "$RUNNER_TEMP/cmo-probe.c" -o "$RUNNER_TEMP/cmo-probe"
+          cat > "$RUNNER_TEMP/cmo-probe.gdb" <<'GDB'
+          set pagination off
+          set confirm off
+          set $hits=0
+          break marker
+          commands
+          silent
+          set $hits=$hits+1
+          if $hits==1
+            monitor instrumentation on
+            monitor zero
+            printf "PROBE_START\n"
+          end
+          if $hits==2
+            monitor dump probe
+            monitor instrumentation off
+            printf "PROBE_END\n"
+            disable
+          end
+          continue
+          end
+          continue
+          GDB
+          valgrind --tool=callgrind --instr-atstart=no --vgdb=yes --vgdb-error=0 --callgrind-out-file="$e/probe.%p" "$RUNNER_TEMP/cmo-probe" > "$e/probe-run.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 60s gdb -nx -batch "$RUNNER_TEMP/cmo-probe" -ex "target remote | vgdb --pid=$pid --wait=20" -x "$RUNNER_TEMP/cmo-probe.gdb" > "$e/probe-gdb.log" 2>&1 || { cat "$e/probe-gdb.log"; exit 1; }
+          wait "$pid"
+          trap - EXIT
+          grep -Fxq PROBE_START "$e/probe-gdb.log"
+          grep -Fxq PROBE_END "$e/probe-gdb.log"
+          grep -Fxq 'events: Ir' "$e/probe.$pid.1"
+          awk '/^summary: / { if ($2>0) ok=1 } END { exit !ok }' "$e/probe.$pid.1"
+          echo "Renderer and Callgrind/VGDB prerequisites passed"
+      - name: Prepare 10 public fixture inputs
+        timeout-minutes: 8
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/cmo-evidence"
+          names=(chatlist.list settings.root peer.info.page chat.screen auth.phone business.hours wallet.home stories.viewer ai.settings stars.list)
+          pkgs=(ChatListUI SettingsUI PeerInfoUI ChatUI AuthUI BusinessUI WalletUI StoriesUI AIAssistantUI StarsUI)
+          printf '%s\n' "${names[@]}" > "$e/pages.txt"
+          for i in "${!names[@]}"; do
+            n="${names[i]}"; p="packages/${pkgs[i]}/Sources/${pkgs[i]}/Loom"
+            test -s "../telegram/$p/$n.loom"
+            test -s "../telegram/$p/$n.mock.json"
+            root="$RUNNER_TEMP/cmo-input/$n"
+            python3 Devkit/desktop/sync-fixtures.py "$PWD/../telegram" "$root" "$n=$p" | tee -a "$e/fixture-sync.log"
+            test -s "$root/fixtures/$n.loom"
+            test -s "$root/fixtures/$n.mock.json"
+            python3 -c 'import json,sys; t=json.load(open(sys.argv[1])); assert "Day" in t and "Night" in t' "$root/assets/theme/themes.json"
+          done
+          (cd "$RUNNER_TEMP/cmo-input" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$e/fixtures.sha256"
+      - name: Import Swift signing keys
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@d8e84bc3a450686a95474d7d6fa4a3301498debc
+        with:
+          swift-version: '6.2.3'
+      - name: Compiler and shared Rust build
+        timeout-minutes: 28
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/cmo-evidence"
+          exec > >(tee "$e/rust-build.log") 2>&1
+          swift --version | tee "$e/swift-version.txt"
+          swift --version | grep -F 'Swift version 6.2.3'
+          rustup toolchain install 1.100.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.0
+          echo "RUSTUP_TOOLCHAIN=1.100.0" >> "$GITHUB_ENV"
+          rustc --version
+          cargo --version
+          printf 'public func f(_ x: Int) -> Int { x + 1 }\n' > "$RUNNER_TEMP/cmo-flag.swift"
+          swiftc -O -whole-module-optimization -cross-module-optimization -emit-module "$RUNNER_TEMP/cmo-flag.swift" -o "$RUNNER_TEMP/cmo-flag.swiftmodule"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          echo "CARGO_PROFILE_RELEASE_LTO=thin" >> "$GITHUB_ENV"
+          features=capture
+          if pkg-config --atleast-version=1.0 libpipewire-0.3; then features+=,pipewire-camera; fi
+          cd Devkit/gpui
+          lib=$(cargo rustc --release --locked --lib --crate-type cdylib --features "$features" --message-format=json-render-diagnostics -- -C 'link-arg=-Wl,-soname,libloom_gpui.so' | python3 ../desktop/package-library.py libloom_gpui.so)
+          test -s "$lib/libloom_gpui.so"
+          sha256sum "$lib/libloom_gpui.so" | tee "$e/rust.sha256"
+      - name: Two clean Swift builds and baseline renderer gate
+        timeout-minutes: 38
+        shell: bash
+        working-directory: source/Devkit/desktop
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/cmo-evidence"
+          case "$RUNNER_TEMP" in *' '*) exit 1;; esac
+          test ! -e "$RUNNER_TEMP/cmo-A-build" && test ! -e "$RUNNER_TEMP/cmo-B-build"
+          for v in A B; do
+            build="$RUNNER_TEMP/cmo-$v-build"
+            flags="--scratch-path $build -v"
+            if [[ "$v" == B ]]; then flags+=" -Xswiftc -cross-module-optimization"; fi
+            printf 'LOOM_SWIFT_FLAGS=%s\n' "$flags" | tee "$e/$v-flags.txt"
+            env LOOM_SWIFT_FLAGS="$flags" /usr/bin/time -f 'wall_seconds=%e max_rss_kib=%M' -o "$e/$v-build-time.txt" ./package.sh > "$RUNNER_TEMP/cmo-$v-build.log" 2>&1 || { tail -n 200 "$RUNNER_TEMP/cmo-$v-build.log"; exit 1; }
+            grep -m2 'swift-frontend' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/$v-compiler-sample.txt"
+            if [[ "$v" == A ]]; then
+              if grep -q -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log"; then exit 1; fi
+            else
+              grep -m2 -- '-cross-module-optimization' "$RUNNER_TEMP/cmo-$v-build.log" > "$e/B-cmo-sample.txt"
+            fi
+            pkg="$RUNNER_TEMP/cmo-$v"
+            test ! -e "$pkg"
+            test -x dist/LoomDesktop/LoomDesktop
+            mv dist/LoomDesktop "$pkg"
+            rm -f dist/LoomDesktop.tar.gz
+            test "$(sha256sum "$pkg/libloom_gpui.so" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$e/rust.sha256")"
+            stat -c '%s' "$pkg/LoomDesktop" > "$e/$v-binary-bytes.txt"
+            sha256sum "$pkg/LoomDesktop" > "$e/$v-binary.sha256"
+            cat "$e/$v-build-time.txt" "$e/$v-binary-bytes.txt"
+            (cd "$RUNNER_TEMP/cmo-input"; sha256sum -c "$e/fixtures.sha256" >/dev/null)
+            if [[ "$v" == A ]]; then
+              (
+                cd "$pkg"
+                xvfb-run -a -s '-screen 0 1920x1440x24' timeout 120s ./LoomDesktop --bench media-grid-fling --frames 12 --json "$e/A-first-smoke.json"
+                root="$RUNNER_TEMP/cmo-input/settings.root"
+                xvfb-run -a -s '-screen 0 1920x1440x24' timeout 60s ./LoomDesktop "$root/fixtures/settings.root.loom" --fixture --theme "$root/assets/theme/themes.json:Day" --shot "$e/A-first-shot.png"
+              )
+              python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["frames"]==j["painted"]==12,j' "$e/A-first-smoke.json"
+              test -s "$e/A-first-shot.png"
+            fi
+            if [[ "$v" == A && "$build" == "$RUNNER_TEMP/cmo-A-build" ]]; then rm -rf -- "$build"; fi
+          done
+          cmp "$RUNNER_TEMP/cmo-A/libloom_gpui.so" "$RUNNER_TEMP/cmo-B/libloom_gpui.so"
+          df -h "$RUNNER_TEMP"
+      - name: Same-page pixels and existing desktop regression scripts
+        timeout-minutes: 15
+        shell: bash
+        working-directory: source/Devkit/desktop
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/cmo-evidence"
+          for v in A B; do
+            pkg="$RUNNER_TEMP/cmo-$v"
+            mkdir -p "$e/$v"
+            (
+              cd "$pkg"
+              xvfb-run -a -s '-screen 0 1920x1440x24' timeout 120s ./LoomDesktop --bench media-grid-fling --frames 12 --json "$e/$v/smoke.json"
+              for n in $(cat "$e/pages.txt"); do
+                root="$RUNNER_TEMP/cmo-input/$n"
+                for theme in Day Night; do
+                  xvfb-run -a -s '-screen 0 1920x1440x24' timeout 60s ./LoomDesktop "$root/fixtures/$n.loom" --fixture --theme "$root/assets/theme/themes.json:$theme" --shot "$e/$v/$n.$theme.png"
+                done
+              done
+            )
+            xvfb-run -a -s '-screen 0 1920x1440x24' python3 Tests/backdrop/check.py "$pkg" > "$e/$v-backdrop.log" 2>&1
+            xvfb-run -a -s '-screen 0 1920x1440x24' python3 Tests/ime/check.py replay "$pkg" > "$e/$v-ime.log" 2>&1
+            xvfb-run -a -s '-screen 0 1920x1440x24' python3 Tests/drop/check.py "$pkg" > "$e/$v-drop.log" 2>&1
+            xvfb-run -a -s '-screen 0 1920x1440x24' python3 Tests/selection/check.py "$pkg" > "$e/$v-selection.log" 2>&1
+          done
+          /usr/bin/python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          from PIL import Image
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'cmo-evidence'
+          result={}
+          for name in (out/'pages.txt').read_text().splitlines():
+              for theme in ('Day','Night'):
+                  base=f'{name}.{theme}.png'
+                  a=Image.open(out/'A'/base).convert('RGBA')
+                  b=Image.open(out/'B'/base).convert('RGBA')
+                  aa,bb=a.tobytes(),b.tobytes()
+                  assert a.size==b.size and aa==bb,base
+                  assert len(set(a.getdata()))>=16,('nontrivial pixel gate',base)
+                  result[base]={'size':a.size,'rgba_sha256':hashlib.sha256(aa).hexdigest()}
+          for v in ['A','B']:
+              j=json.load(open(out/v/'smoke.json')); assert j['frames']==j['painted']==12,j
+          assert len(result)==20
+          (out/'pixels.json').write_text(json.dumps(result,indent=2))
+          print('20 fixture/theme pairs equal; not yet submission evidence')
+          PY
+      - name: Whole-process Callgrind on six unmodified scenes
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/cmo-evidence"
+          cat > "$RUNNER_TEMP/cmo-profile.sh" <<'BASH'
+          set -euo pipefail
+          pkg=$1; scene=$2; out=$3
+          cd "$pkg"
+          sym='$s11LoomDesktop5BenchC4tickSdyF'
+          test "$(nm --defined-only --format=posix LoomDesktop | awk -v s="$sym" '$1==s && $2~/^[tT]$/ {n++} END{print n+0}')" = 1
+          valgrind --tool=callgrind --instr-atstart=no --vgdb=yes --vgdb-error=0 --callgrind-out-file="$out.%p" ./LoomDesktop --bench "$scene" --frames 240 --json "$out.json" > "$out.run.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          cat > "$out.gdb" <<'GDB'
+          set pagination off
+          set confirm off
+          set $hits=0
+          break '$s11LoomDesktop5BenchC4tickSdyF'
+          commands
+          silent
+          set $hits=$hits+1
+          if $hits==31
+            monitor instrumentation on
+            monitor zero
+            printf "MEASURE_START_31\n"
+          end
+          if $hits==271
+            monitor dump measured240
+            monitor instrumentation off
+            printf "MEASURE_END_271\n"
+            disable
+          end
+          continue
+          end
+          continue
+          GDB
+          timeout 160s gdb -nx -batch LoomDesktop -ex "target remote | vgdb --pid=$pid --wait=20" -x "$out.gdb" > "$out.gdb.log" 2>&1 || { tail -n 80 "$out.gdb.log"; exit 1; }
+          wait "$pid"
+          trap - EXIT
+          grep -Fxq MEASURE_START_31 "$out.gdb.log"
+          grep -Fxq MEASURE_END_271 "$out.gdb.log"
+          test "$(find "$(dirname "$out")" -maxdepth 1 -name "$(basename "$out").$pid.[0-9]*" -type f | wc -l)" -eq 1
+          grep -Fxq 'events: Ir' "$out.$pid.1"
+          awk '/^summary: / { if ($2>0) {print $2; ok=1} } END { exit !ok }' "$out.$pid.1" > "$out.instructions"
+          sed -n '1,30p' "$out.$pid.1" > "$out.callgrind-header.txt"
+          sha256sum "$out.$pid.1" > "$out.callgrind.sha256"
+          gzip -c "$out.$pid.1" > "$out.callgrind.gz"
+          rm -- "$out.$pid.1" "$out.$pid"
+          BASH
+          bash -n "$RUNNER_TEMP/cmo-profile.sh"
+          for scene in chat-stream-burst chat-fling-live search-typing media-grid-zoom media-grid-fling sticker-grid-fling; do
+            for v in A B; do
+              xvfb-run -a -s '-screen 0 1920x1440x24' timeout 170s bash "$RUNNER_TEMP/cmo-profile.sh" "$RUNNER_TEMP/cmo-$v" "$scene" "$e/$v/$scene"
+            done
+          done
+          python3 - <<'PY'
+          import json,os,pathlib
+          out=pathlib.Path(os.environ['RUNNER_TEMP'])/'cmo-evidence'
+          result={}
+          for scene in 'chat-stream-burst chat-fling-live search-typing media-grid-zoom media-grid-fling sticker-grid-fling'.split():
+              counts=[]
+              for v in ('A','B'):
+                  j=json.load(open(out/v/(scene+'.json')))
+                  assert j['frames']==j['painted']==240 and j['scenario']==scene,j
+                  x=int((out/v/(scene+'.instructions')).read_text().strip())
+                  assert x>0
+                  counts.append(x)
+              a,b=counts
+              result[scene]={'A_instructions':a,'B_instructions':b,'percent_reduction':100*(a-b)/a}
+          (out/'instructions.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          print('Single screening pass, no Arena claim.')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: loom-cmo-evidence
+          path: ${{ runner.temp }}/cmo-evidence/
+          if-no-files-found: warn
+          retention-days: 2
+
