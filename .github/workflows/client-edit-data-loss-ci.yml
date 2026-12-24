@@ -1,0 +1,92 @@
+name: Portable client edit preservation — isolated validation
+on:
+  push:
+    branches: [midnight/client-edit-proof-ci]
+    paths: ['.github/workflows/client-edit-data-loss-ci.yml']
+permissions:
+  contents: read
+concurrency:
+  group: client-edit-data-loss-ci
+  cancel-in-progress: false
+jobs:
+  tests:
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.event_name == 'push' && github.ref == 'refs/heads/midnight/client-edit-proof-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      IOS_PIN: d97259c9d03100d284a1a1fe1da3428795872cfc
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify candidate sources and toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' '3505ef371162e781b57780ce4b5acb3c6d8defcf51da6c4cf18408006cf029ce  tools/portable-client/Hosts/ClientApp/ClientMain.swift' '7af40064434c3f45c1249b3b410d05ef216336ed6c99fc74e02f3d4ab5a8edc5  tools/portable-client/Hosts/ClientAppTests/ClientDraftTests.swift' | sha256sum -c -
+          df -h /
+          if ! swift --version 2>/dev/null | grep -q 'Swift version 6.2.3'; then
+            mkdir -p "$RUNNER_TEMP/swift"
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --max-time 300 https://download.swift.org/swift-6.2.3-release/ubuntu2404/swift-6.2.3-RELEASE/swift-6.2.3-RELEASE-ubuntu24.04.tar.gz -o "$RUNNER_TEMP/swift.tar.gz"
+            printf '%s  %s\n' '3e0b8eaf9210131a1756e6a1a9e9103bac83609a0ae604d6f2e791053f98f115' "$RUNNER_TEMP/swift.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/swift.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/swift"
+            rm "$RUNNER_TEMP/swift.tar.gz"
+            "$RUNNER_TEMP/swift/usr/bin/swift" --version | grep -F 'Swift version 6.2.3'
+            echo "$RUNNER_TEMP/swift/usr/bin" >> "$GITHUB_PATH"
+          fi
+          rustc --version
+          python3 - <<'PY'
+          import re, subprocess
+          v=tuple(map(int,re.search(r'rustc (\d+)\.(\d+)\.(\d+)',subprocess.check_output(['rustc','--version'],text=True)).groups()))
+          if v < (1,96,1):
+              subprocess.run(['rustup','toolchain','install','1.100.0','--profile','minimal','--no-self-update'],check=True)
+              with open(__import__('os').environ['GITHUB_ENV'],'a') as f: f.write('RUSTUP_TOOLCHAIN=1.100.0\n')
+          PY
+      - name: Install portable build dependencies on the ephemeral runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential pkg-config libasound2-dev libcurl4-openssl-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libxml2-dev mesa-vulkan-drivers
+      - name: Check out public engine sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config submodule.packages/Loom.url https://github.com/TelegramMessenger/Loom.git
+          git submodule update --init -- packages/Loom
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$IOS_PIN"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$IOS_PIN"
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/libvpx/libvpx
+      - name: Stage public portable tree (no account or API credentials)
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          rustc --version
+          python3 -B tools/portable-client/stage.py "$RUNNER_TEMP/client-edit"
+          df -h /
+      - name: Build native portable dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/client-edit/tree"
+          cargo build --release --manifest-path native/Cargo.toml
+          cargo build --release --lib --manifest-path host/media/Cargo.toml
+          cargo build --release --lib --manifest-path playback/Cargo.toml
+          (cd host/gpui && cargo rustc --locked --release --lib --crate-type cdylib --features capture)
+          df -h /
+      - name: Build real portable app and run draft regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/client-edit/tree"
+          export CLIENT_NATIVE_LIBRARY="$PWD/native/target/release"
+          export LOOM_HOST_LIBRARY="$PWD/host/gpui/target/release"
+          export CLIENT_MEDIA_LIBRARY="$PWD/host/media/target/release"
+          export CLIENT_PLAYBACK_LIBRARY="$PWD/playback/target/release"
+          swift test --jobs 2 --filter ClientDraftTests
+      - name: Disk use
+        if: always()
+        run: df -h /; du -sh "$RUNNER_TEMP/client-edit" "$RUNNER_TEMP/swift" 2>/dev/null || true
