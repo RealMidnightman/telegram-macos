@@ -1,19 +1,15 @@
-name: BoundedMemory cross-platform proof
+name: LinuxPower stock test
 on:
   push:
-    branches: [midnight/bounded-memory-proof-ci]
+    branches: [midnight/linux-power-stock-ci]
     paths: [.github/workflows/telegram-icons-theme-proof.yml]
 permissions:
   contents: read
 jobs:
   test:
-    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/bounded-memory-proof-ci' && github.event_name == 'push' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    if: ${{ github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref == 'refs/heads/midnight/linux-power-stock-ci' && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
     defaults:
@@ -24,60 +20,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: TelegramMessenger/telegram-macos
-          ref: 9e977f73e2d12230d86c5603ba268034e6b862be
+          ref: 198e6a5d9ec67a0b1be087d229c9984d7023e654
           path: source
           persist-credentials: false
           submodules: false
           sparse-checkout: |
+            packages/PlatformServices
             packages/BoundedInflate
-            tools/test-linux-parsers
-      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
-        if: runner.os == 'Windows'
-        with:
-          swift-version: swift-6.4.4-release
-          swift-build: 6.4.4-RELEASE
-      - name: Verify source and original full package on Windows
-        if: runner.os == 'Windows'
+      - name: Run existing LinuxPower tests on unmodified upstream
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 9e977f73e2d12230d86c5603ba268034e6b862be
-          swift --version
-          swift build --package-path packages/BoundedInflate
-          swift test --package-path packages/BoundedInflate --filter BoundedMemoryTests 2>&1 | tee "$RUNNER_TEMP/bounded-memory-original.log"
-          grep -Eq 'Executed 3 tests, with 0 failures' "$RUNNER_TEMP/bounded-memory-original.log"
-      - name: Verify original full package on Linux
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = 9e977f73e2d12230d86c5603ba268034e6b862be
+          test "$(git rev-parse HEAD)" = 198e6a5d9ec67a0b1be087d229c9984d7023e654
+          git diff --exit-code
           docker pull --quiet "$SWIFT_IMAGE"
           prefix=(docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD" "$SWIFT_IMAGE")
           "${prefix[@]}" swift --version
-          "${prefix[@]}" swift build --package-path packages/BoundedInflate
-          "${prefix[@]}" swift test --package-path packages/BoundedInflate --filter BoundedMemoryTests 2>&1 | tee "$RUNNER_TEMP/bounded-memory-original.log"
-          grep -Eq 'Executed 3 tests, with 0 failures' "$RUNNER_TEMP/bounded-memory-original.log"
-      - name: Enable the existing three-test portable suite in the existing shared runner
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import pathlib
-          p=pathlib.Path("tools/test-linux-parsers")
-          before=p.read_bytes()
-          nl=b"\r\n" if b"\r\n" in before else b"\n"
-          marker=nl+b"]"+nl+nl+b"OPTIMIZED = "
-          assert before.count(marker)==1
-          entry=b'    {"package": "BoundedInflate", "suite": "BoundedMemoryTests", "submodules": []},'
-          assert b"BoundedMemoryTests" not in before
-          p.write_bytes(before.replace(marker,nl+entry+marker,1))
-          PY
-          git diff --check
-          git diff --stat
-          git diff -- tools/test-linux-parsers
-          test "$(git diff --name-only)" = tools/test-linux-parsers
-          test "$(git diff --numstat | awk '{print $1, $2}')" = '1 0'
-          if [[ "${RUNNER_OS}" == Windows ]]; then
-            python tools/test-linux-parsers BoundedMemoryTests 2>&1 | tee "$RUNNER_TEMP/bounded-memory-suite.log"
-          else
-            python3 tools/test-linux-parsers BoundedMemoryTests --prefix "docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume $PWD:$PWD --workdir $PWD $SWIFT_IMAGE" 2>&1 | tee "$RUNNER_TEMP/bounded-memory-suite.log"
-          fi
-          grep -Eq '\| BoundedMemoryTests \| BoundedMemory \| 3 \| [0-9]+ \| passed \|' "$RUNNER_TEMP/bounded-memory-suite.log"
+          "${prefix[@]}" swift test --package-path packages/PlatformServices --filter LinuxPowerTests 2>&1 | tee "$RUNNER_TEMP/linux-power-stock.log"
+          git diff --exit-code
+          grep -Eq 'Executed 11 tests, with 0 failures' "$RUNNER_TEMP/linux-power-stock.log"
