@@ -48,7 +48,7 @@
  import InputDataUI
  import InstantPageRendering
  import LoomCore
-@@ -8,24 +14,73 @@
+@@ -8,24 +14,78 @@
  @testable import ChatMessageContent
  
  final class InstantPageOverlayTests: ArticleTestCase {
@@ -67,15 +67,14 @@
 +        view.view.frame = CGRect(origin: .zero, size: layout.contentSize)
 +        let window = PortableWindow(size: layout.contentSize)
 +        window.root.addSubview(view.view)
++        window.makeKeyAndOrderFront(nil)
 +        view.update(layout: layout, theme: pageTheme)
 +        return (view, window)
 +        #endif
 +    }
 +
 +    private func closeOverlay(_ window: OverlayWindow) {
-+        #if os(macOS)
 +        window.close()
-+        #endif
 +    }
 +
 +    private func mouseDown(_ view: ArticlePreview, at point: CGPoint, in window: OverlayWindow, clicks: Int = 1) throws {
@@ -87,7 +86,7 @@
          view.view.updateNow()
 -    }
 -
-+        _ = window.send(HandedOnEvent(.primaryDown, at: point, in: window, clickCount: clicks))
++        try portablePointer(view, .primaryDown, at: point, in: window, clicks: clicks)
 +        #endif
 +        view.view.updateNow()
 +    }
@@ -97,13 +96,19 @@
 +    private func linkClick(_ view: ArticlePreview, at point: CGPoint, in window: OverlayWindow) throws {
 +        try mouseDown(view, at: point, in: window)
 +        #if !os(macOS)
-+        finishPortablePress(view, at: point, in: window)
++        try finishPortablePress(view, at: point, in: window)
 +        #endif
 +    }
 +
 +    #if !os(macOS)
-+    private func finishPortablePress(_ view: ArticlePreview, at point: CGPoint, in window: OverlayWindow, clicks: Int = 1) {
-+        _ = window.send(HandedOnEvent(.primaryUp, at: point, in: window, clickCount: clicks))
++    // Exercise the actual portable host view delivery, matching the direct macOS fixture.
++    private func portablePointer(_ view: ArticlePreview, _ kind: LoomEventKind, at point: CGPoint, in window: OverlayWindow, clicks: Int = 1) throws {
++        let event = try XCTUnwrap(HandedOnEvent(kind, at: point, in: window, clickCount: clicks).platformEvent)
++        view.view.deliver(event)
++    }
++
++    private func finishPortablePress(_ view: ArticlePreview, at point: CGPoint, in window: OverlayWindow, clicks: Int = 1) throws {
++        try portablePointer(view, .primaryUp, at: point, in: window, clicks: clicks)
 +        view.view.updateNow()
 +    }
 +    #endif
@@ -127,7 +132,7 @@
          let preview = view.view
          preview.updateNow()
          XCTAssertNotNil(preview.element(id: "article-paragraph/0"))
-@@ -46,7 +101,7 @@
+@@ -46,7 +106,7 @@
          XCTAssertEqual(target(view, at: linkPoint)?.style.cursor, "pointingHand")
          var tapped: String?
          view.openUrl = { value, _ in tapped = value.url }
@@ -136,7 +141,7 @@
          XCTAssertEqual(tapped, url)
  
          _ = preview.handle("reveal")
-@@ -59,14 +114,25 @@
+@@ -59,14 +119,25 @@
      func testThinkingParagraphUsesLoomShimmerAndKeepsTextInteraction() throws {
          let sample = layout([.paragraph(.plain("Before")), .thinking(.plain("Thinking")), .paragraph(.plain("After"))])
          guard case let .text(thinking) = sample.items[1], thinking.isThinking else { return XCTFail("Missing thinking paragraph") }
@@ -164,7 +169,7 @@
          let layer = try XCTUnwrap(shimmer.renderObject as? CALayer)
          let mask = try XCTUnwrap(layer.mask as? CAGradientLayer)
          XCTAssertEqual(mask.bounds.width, expanded.width + 2 * (expanded.width + 200))
-@@ -77,6 +143,7 @@
+@@ -77,6 +148,7 @@
          XCTAssertEqual(sweep.duration, 1)
          XCTAssertEqual(sweep.repeatCount, .infinity)
          XCTAssertEqual((sweep.toValue as? NSNumber)?.doubleValue, Double(expanded.width + 200))
@@ -172,7 +177,7 @@
          XCTAssertTrue(preview.subviews.isEmpty)
  
          let line = try XCTUnwrap(thinking.textItem.lines.first)
-@@ -89,24 +156,31 @@
+@@ -89,24 +161,31 @@
          let cell = InstantPageTableCell(text: .plain("Header"), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
          let layout = layout([.table(title: .empty, rows: [.init(cells: Array(repeating: cell, count: 15))], bordered: true, striped: false, compact: false)])
          guard case let .table(table)? = layout.items.first, table.isHorizontallyScrollable else { return XCTFail("Missing wide table") }
@@ -195,9 +200,9 @@
          preview.mouseDragged(with: try mouse(.leftMouseDragged, x: start + 27))
          preview.mouseUp(with: try mouse(.leftMouseUp, x: start + 27))
 +        #else
-+        _ = window.send(HandedOnEvent(.primaryDown, at: CGPoint(x: start, y: track.midY), in: window))
-+        _ = window.send(HandedOnEvent(.primaryDragged, at: CGPoint(x: start + 27, y: track.midY), in: window))
-+        _ = window.send(HandedOnEvent(.primaryUp, at: CGPoint(x: start + 27, y: track.midY), in: window))
++        try portablePointer(view, .primaryDown, at: CGPoint(x: start, y: track.midY), in: window)
++        try portablePointer(view, .primaryDragged, at: CGPoint(x: start + 27, y: track.midY), in: window)
++        try portablePointer(view, .primaryUp, at: CGPoint(x: start + 27, y: track.midY), in: window)
 +        #endif
          preview.updateNow()
          XCTAssertEqual(preview.rect(of: thumb).midX, start + 27, accuracy: 0.5)
@@ -207,7 +212,7 @@
      func testHiddenTableTitleAndVisibleCellLinkUseDifferentConfirmation() throws {
          let title = RichText.url(text: .plain("Open Telegram"), url: url, webpageId: nil)
          let cell = InstantPageTableCell(text: .url(text: .plain(url), url: url, webpageId: nil), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
-@@ -116,8 +190,8 @@
+@@ -116,8 +195,8 @@
          let titleLayout = try XCTUnwrap(table.titleSubLayout)
          let cellLayout = try XCTUnwrap(table.cells.first?.subLayout)
          let cellFrame = try XCTUnwrap(table.cells.first?.frame)
@@ -218,7 +223,7 @@
          var confirmations: [Bool] = []
          view.openUrl = { link, confirm in
              XCTAssertEqual(link.url, self.url)
-@@ -135,6 +209,8 @@
+@@ -135,6 +214,8 @@
          }
          XCTAssertEqual(confirmations, [true, false])
      }
@@ -227,7 +232,7 @@
  
      func testTableSpoilerClickRevealsText() throws {
          let cell = InstantPageTableCell(text: .textSpoiler(text: .plain("Secret")), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
-@@ -146,22 +222,25 @@
+@@ -146,22 +227,25 @@
          let spoiler = try XCTUnwrap(line.spoilerItems.first)
          let point = CGPoint(x: table.frame.minX + cell.frame.minX + text.frame.minX + text.textItem.alignedLineFrame(line).minX + spoiler.frame.midX,
                              y: table.frame.minY + cell.frame.minY + text.frame.minY + spoiler.frame.midY)
@@ -257,7 +262,7 @@
  
      func testArticleButtonRequiresReleaseOnTheSameEnabledButton() throws {
          let open = InstantPageButton(text: .plain("Open"), action: .url(url), color: nil)
-@@ -174,14 +253,18 @@
+@@ -174,14 +258,18 @@
          }
          XCTAssertEqual(targets.count, 2)
          guard targets.count == 2 else { return }
@@ -273,12 +278,12 @@
                  modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0))
              view.view.mouseUp(with: event)
 +            #else
-+            _ = window.send(HandedOnEvent(.primaryUp, at: point, in: window))
++            try portablePointer(view, .primaryUp, at: point, in: window)
 +            #endif
          }
  
          try mouseDown(view, at: targets[0], in: window)
-@@ -195,8 +278,12 @@
+@@ -195,8 +283,12 @@
  
          try mouseDown(view, at: targets[0], in: window)
          let slid = CGPoint(x: targets[0].x + 9, y: targets[0].y + 2)
@@ -286,12 +291,12 @@
          view.view.mouseDragged(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDragged, location: view.view.convert(slid, to: nil),
              modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
 +        #else
-+        _ = window.send(HandedOnEvent(.primaryDragged, at: slid, in: window))
++        try portablePointer(view, .primaryDragged, at: slid, in: window)
 +        #endif
          try mouseUp(at: slid)
          XCTAssertEqual(actions, [.url(url), .url(url)])
  
-@@ -216,15 +303,24 @@
+@@ -216,15 +308,24 @@
          let frame = text.textItem.alignedLineFrame(line)
          let point = CGPoint(x: table.frame.minX + cell.frame.minX + text.frame.minX + frame.minX + 8,
                              y: table.frame.minY + cell.frame.minY + text.frame.minY + frame.midY)
@@ -303,22 +308,22 @@
          let wordWidth = line.selectRect.width
          XCTAssertGreaterThan(wordWidth, 0)
 +        #if !os(macOS)
-+        finishPortablePress(view, at: point, in: window, clicks: 2)
++        try finishPortablePress(view, at: point, in: window, clicks: 2)
 +        #endif
          try mouseDown(view, at: point, in: window, clicks: 3)
          XCTAssertGreaterThan(line.selectRect.width, wordWidth)
 +        #if !os(macOS)
-+        finishPortablePress(view, at: point, in: window, clicks: 3)
++        try finishPortablePress(view, at: point, in: window, clicks: 3)
 +        #endif
          try mouseDown(view, at: point, in: window)
          XCTAssertEqual(line.selectRect, .zero)
 +        #if !os(macOS)
-+        finishPortablePress(view, at: point, in: window)
++        try finishPortablePress(view, at: point, in: window)
 +        #endif
      }
  
      func testSpoilerClickRevealsEveryTextOfTheDocument() throws {
-@@ -245,12 +341,13 @@
+@@ -245,12 +346,13 @@
          }
          guard case let .text(text)? = layout.items.first else { return XCTFail("Missing spoiler text") }
          let spoiler = try XCTUnwrap(text.textItem.lines.first?.spoilerItems.first)
@@ -334,7 +339,7 @@
      private final class Responder: NSView {
          var presses = 0
          var releases = 0
-@@ -262,8 +359,8 @@
+@@ -262,8 +364,8 @@
      func testUnclaimedClicksReachTheHostAndClaimedOnesDoNot() throws {
          let link = RichText.url(text: .plain("Read more"), url: url, webpageId: nil)
          let sample = layout([.paragraph(.plain("Plain")), .paragraph(link)])
@@ -345,7 +350,7 @@
          let parent = Responder(frame: view.view.frame)
          window.contentView = parent
          parent.addSubview(view.view)
-@@ -294,8 +391,8 @@
+@@ -294,8 +396,8 @@
  
      func testPlainClicksInAnExpandedSectionStayInTheArticle() throws {
          let sample = layout([.paragraph(.plain("Outer words")), .details(title: .plain("Open"), blocks: [.paragraph(.plain("Inner words"))], expanded: true)])
@@ -356,7 +361,7 @@
          let parent = Responder(frame: view.view.frame)
          window.contentView = parent
          parent.addSubview(view.view)
-@@ -311,11 +408,13 @@
+@@ -311,11 +413,13 @@
          XCTAssertFalse(line.selectRect.isEmpty)
      }
  
@@ -372,7 +377,7 @@
          var shown: [(text: String, rect: CGRect)] = []
          let presenter = LoomTooltip.onShow
          LoomTooltip.onShow = { region, text, _ in shown.append((text, region.rect)) }
-@@ -326,11 +425,11 @@
+@@ -326,11 +430,11 @@
          let point = CGPoint(x: frame.minX + 6, y: frame.midY)
          var opened = 0
          view.openUrl = { _, _ in opened += 1 }
