@@ -1,0 +1,174 @@
+diff -ruN a/packages/PlatformServices/Sources/PlatformLinux/LinuxLauncherBadge.swift b/packages/PlatformServices/Sources/PlatformLinux/LinuxLauncherBadge.swift
+--- a/packages/PlatformServices/Sources/PlatformLinux/LinuxLauncherBadge.swift	2026-12-25 14:17:58.773348905 -0300
++++ b/packages/PlatformServices/Sources/PlatformLinux/LinuxLauncherBadge.swift	2026-12-25 14:18:25.481864661 -0300
+@@ -1,4 +1,5 @@
+ import Foundation
++import PlatformServices
+ 
+ public struct LinuxLauncherUpdate {
+     public let uri: String
+@@ -75,42 +76,17 @@
+ }
+ 
+ public final class LinuxLauncherBadge {
+-    private let uri: String
+-    private let send: (LinuxLauncherUpdate) -> Bool
+-    private var desired: Int64 = 0
+-    private var delivered: Int64?
+-    private var sending = false
+-    private var invalidated = false
++    private let badge: DesktopUnreadBadge<Int64>
+ 
+     public init?(desktopFile: String, send: @escaping (LinuxLauncherUpdate) -> Bool) {
+         guard desktopFile.hasSuffix(".desktop"), desktopFile.utf8.count <= 255,
+               desktopFile.first != ".", desktopFile.utf8.allSatisfy({
+                   (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 46, 95].contains($0)
+               }) else { return nil }
+-        uri = "application://" + desktopFile
+-        self.send = send
++        let uri = "application://" + desktopFile
++        badge = DesktopUnreadBadge { count, reply in reply(send(LinuxLauncherUpdate(uri: uri, count: count))) }
+     }
+ 
+-    public func update(_ label: String?) {
+-        desired = max(0, label.flatMap(Int64.init) ?? 0)
+-        flush()
+-    }
+-
+-    public func launcherDidRestart() {
+-        invalidated = true
+-        flush()
+-    }
+-
+-    private func flush() {
+-        guard !sending else { return }
+-        sending = true
+-        defer { sending = false }
+-        while invalidated || delivered != desired {
+-            invalidated = false
+-            let count = desired
+-            let accepted = send(LinuxLauncherUpdate(uri: uri, count: count))
+-            delivered = accepted ? count : nil
+-            if !accepted && desired == count { break }
+-        }
+-    }
++    public func update(_ label: String?) { badge.update(label) }
++    public func launcherDidRestart() { badge.refresh() }
+ }
+diff -ruN a/packages/PlatformServices/Sources/PlatformServices/DesktopUnreadBadge.swift b/packages/PlatformServices/Sources/PlatformServices/DesktopUnreadBadge.swift
+--- a/packages/PlatformServices/Sources/PlatformServices/DesktopUnreadBadge.swift	1969-12-31 20:00:00.000000000 -0400
++++ b/packages/PlatformServices/Sources/PlatformServices/DesktopUnreadBadge.swift	2026-12-25 14:18:25.482240644 -0300
+@@ -0,0 +1,40 @@
++// Shared delivery state for the desktop launcher's synchronous and taskbar's asynchronous sends.
++public final class DesktopUnreadBadge<Count: FixedWidthInteger> {
++    private final class Attempt {}
++    private let send: (Count, @escaping (Bool) -> Void) -> Void
++    private var active: Attempt?
++    private var delivering = false
++    private var invalidated = false
++    private var applied: Count?
++    private var desired: Count = 0
++
++    public init(send: @escaping (Count, @escaping (Bool) -> Void) -> Void) { self.send = send }
++
++    public func update(_ label: String?, supersede: Bool = false) {
++        if supersede { (active, applied) = (nil, nil) }
++        desired = max(0, label.flatMap { Count($0, radix: 10) } ?? 0)
++        flush()
++    }
++
++    public func refresh() { invalidated = true; flush() }
++
++    public func flush() {
++        guard !delivering else { return }
++        delivering = true
++        defer { delivering = false }
++        while active == nil && (invalidated || applied != desired) {
++            invalidated = false
++            let attempt = Attempt(), value = desired
++            var isRefused = false
++            active = attempt
++            send(value) { [weak self] accepted in
++                guard let self = self, self.active === attempt else { return }
++                self.active = nil
++                self.applied = accepted ? value : nil
++                isRefused = !accepted
++                if self.desired != value { self.flush() }
++            }
++            if isRefused, desired == value { break }
++        }
++    }
++}
+diff -ruN a/packages/PlatformServices/Sources/PlatformWindows/WindowsTaskbarBadge.swift b/packages/PlatformServices/Sources/PlatformWindows/WindowsTaskbarBadge.swift
+--- a/packages/PlatformServices/Sources/PlatformWindows/WindowsTaskbarBadge.swift	2026-12-25 14:17:58.773348905 -0300
++++ b/packages/PlatformServices/Sources/PlatformWindows/WindowsTaskbarBadge.swift	2026-12-25 14:18:25.482035713 -0300
+@@ -1,3 +1,5 @@
++import PlatformServices
++
+ public protocol WindowsTaskbarBadgeHost: WindowsApplicationHost {
+     var taskbarBadge: WindowsTaskbarBadge { get }
+ }
+@@ -21,25 +23,18 @@
+ 
+ public final class WindowsTaskbarBadge {
+     public typealias Completion = (Bool) -> Void
+-    private typealias Send = (Int32, @escaping Completion) -> Void
+-    private final class Attempt {}
+-
+-    private let send: Send
+-    private var active: Attempt?
+-    private var delivering = false
+-    private var applied: Int32?
+-    private var desired: Int32 = 0
++    private let badge: DesktopUnreadBadge<Int32>
+     public private(set) var label: String?
+ 
+     public init(badgeUpdater: @escaping (WindowsBadgeNotification, @escaping Completion) -> Void) {
+-        send = { count, completion in
++        badge = DesktopUnreadBadge { count, completion in
+             badgeUpdater(count == 0 ? .clear : .update(xml: "<badge value=\"\(count)\"/>"), completion)
+         }
+     }
+ 
+     public init(describeUnread: @escaping (Int32) -> String,
+                 setOverlayIcon: @escaping (WindowsTaskbarOverlay?, @escaping Completion) -> Void) {
+-        send = { count, completion in
++        badge = DesktopUnreadBadge { count, completion in
+             let overlay = count == 0 ? nil : WindowsTaskbarOverlay(
+                 text: count > 99 ? "99+" : String(count),
+                 accessibilityDescription: describeUnread(count)
+@@ -49,31 +44,11 @@
+     }
+ 
+     public func update(_ label: String?) {
+-        if label == self.label { (active, applied) = (nil, nil) }
++        let supersede = label == self.label
+         self.label = label
+-        desired = max(0, label.flatMap(Int32.init) ?? 0)
+-        flush()
++        badge.update(label, supersede: supersede)
+     }
+ 
+     public func taskbarButtonCreated() { update(label) }
+-
+-    public func flush() {
+-        guard !delivering else { return }
+-        delivering = true
+-        defer { delivering = false }
+-        while active == nil && applied != desired {
+-            let attempt = Attempt()
+-            let value = desired
+-            var isRefused = false
+-            active = attempt
+-            send(value) { [weak self] accepted in
+-                guard let self = self, self.active === attempt else { return }
+-                self.active = nil
+-                self.applied = accepted ? value : nil
+-                isRefused = !accepted
+-                if self.desired != value { self.flush() }
+-            }
+-            if isRefused, desired == value { break }
+-        }
+-    }
++    public func flush() { badge.flush() }
+ }
