@@ -1,0 +1,291 @@
+--- a/packages/ChatMessageContent/Package.swift
++++ b/packages/ChatMessageContent/Package.swift
+@@ -77,6 +77,6 @@
+             .product(name: "InstantPageRendering", package: "InstantPageRendering"),
+             .product(name: "SharedCore", package: "SharedCore"),
+             .product(name: "TelegramTheme", package: "TelegramTheme"),
+-        ], exclude: portableOnly ? ["InstantPageOverlayTests.swift"] : []),
++        ]),
+     ])
+ )
+--- a/packages/ChatMessageContent/Tests/ChatMessageContentTests/ArticlePressTests.swift
++++ b/packages/ChatMessageContent/Tests/ChatMessageContentTests/ArticlePressTests.swift
+@@ -24,18 +24,21 @@
+     }
+ }
+ 
+-private final class HandedOnEvent: LoomInputEvent {
++final class HandedOnEvent: LoomInputEvent {
+     let eventKind: LoomEventKind
+     let eventWindow: LoomHostWindow?
+     let locationInWindow: CGPoint
+     let eventPhase: LoomEventPhase = [], eventMomentum: LoomEventPhase = [], eventModifiers: LoomModifierFlags = []
+     let rawScrollDelta: (x: Double, y: Double, count: Int) = (0, -10, 1)
+-    let timestamp: TimeInterval = 0, eventNumber = 0, clickCount = 1, keyCode: UInt16 = 0
++    let timestamp: TimeInterval = 0, eventNumber = 0, keyCode: UInt16 = 0
++    let clickCount: Int
+     let deltaX: CGFloat = 0, deltaY: CGFloat = 0, scrollingDeltaX: CGFloat = 0, scrollingDeltaY: CGFloat = -10, magnification: CGFloat = 0, rotation: Float = 0
+     let hasPreciseScrollingDeltas = true, isDirectionInvertedFromDevice = false, isARepeat = false
+     let characters: String? = nil, charactersIgnoringModifiers: String? = nil
+ 
+-    init(_ kind: LoomEventKind, at point: CGPoint, in window: LoomHostWindow) { (eventKind, locationInWindow, eventWindow) = (kind, point, window) }
++    init(_ kind: LoomEventKind, at point: CGPoint, in window: LoomHostWindow, clickCount: Int = 1) {
++        (eventKind, locationInWindow, eventWindow, self.clickCount) = (kind, point, window, clickCount)
++    }
+ }
+ 
+ private final class Receiver: LoomHostView {
+--- a/packages/ChatMessageContent/Tests/ChatMessageContentTests/InstantPageOverlayTests.swift
++++ b/packages/ChatMessageContent/Tests/ChatMessageContentTests/InstantPageOverlayTests.swift
+@@ -1,4 +1,10 @@
++import Foundation
++#if os(macOS)
+ import AppKit
++#else
++import LoomNavigation
++import LoomSignalBridge
++#endif
+ import InputDataUI
+ import InstantPageRendering
+ import LoomCore
+@@ -8,10 +14,40 @@
+ @testable import ChatMessageContent
+ 
+ final class InstantPageOverlayTests: ArticleTestCase {
+-    private func mouseDown(_ view: ArticlePreview, at point: CGPoint, in window: NSWindow, clicks: Int = 1) throws {
++    #if os(macOS)
++    private typealias OverlayWindow = NSWindow
++    #else
++    private typealias OverlayWindow = PortableWindow
++    #endif
++
++    private func overlayHost(_ layout: InstantPageV2Layout) throws -> (view: ArticlePreview, window: OverlayWindow) {
++        #if os(macOS)
++        return try host(layout)
++        #else
++        let view = try XCTUnwrap(ArticlePreview())
++        view.view.frame = CGRect(origin: .zero, size: layout.contentSize)
++        let window = PortableWindow(size: layout.contentSize)
++        window.root.addSubview(view.view)
++        view.update(layout: layout, theme: pageTheme)
++        return (view, window)
++        #endif
++    }
++
++    private func closeOverlay(_ window: OverlayWindow) {
++        #if os(macOS)
++        window.close()
++        #endif
++    }
++
++    private func mouseDown(_ view: ArticlePreview, at point: CGPoint, in window: OverlayWindow, clicks: Int = 1) throws {
++        #if os(macOS)
+         let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: view.view.convert(point, to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: clicks, pressure: 1))
+         view.view.updateNow()
+         view.view.mouseDown(with: event)
++        #else
++        view.view.updateNow()
++        _ = window.send(HandedOnEvent(.primaryDown, at: point, in: window, clickCount: clicks))
++        #endif
+         view.view.updateNow()
+     }
+ 
+@@ -24,8 +60,8 @@
+         let link = RichText.strikethrough(.url(text: .plain("Read more"), url: url, webpageId: nil))
+         let spoiler = RichText.textSpoiler(text: .plain("Spoiler"))
+         let sample = layout([.paragraph(link), .paragraph(spoiler)])
+-        let (view, window) = try host(sample)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(sample)
++        defer { closeOverlay(window) }
+         let preview = view.view
+         preview.updateNow()
+         XCTAssertNotNil(preview.element(id: "article-paragraph/0"))
+@@ -59,14 +95,15 @@
+     func testThinkingParagraphUsesLoomShimmerAndKeepsTextInteraction() throws {
+         let sample = layout([.paragraph(.plain("Before")), .thinking(.plain("Thinking")), .paragraph(.plain("After"))])
+         guard case let .text(thinking) = sample.items[1], thinking.isThinking else { return XCTFail("Missing thinking paragraph") }
+-        let (view, window) = try host(sample)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(sample)
++        defer { closeOverlay(window) }
+         let preview = view.view
+         preview.updateNow()
+ 
+         let shimmer = try XCTUnwrap(preview.element(id: "article-thinking/0/shimmer"))
+         let expanded = thinking.frame.insetBy(dx: -4, dy: -4)
+         XCTAssertEqual(preview.rect(of: shimmer), expanded)
++        #if os(macOS)
+         let layer = try XCTUnwrap(shimmer.renderObject as? CALayer)
+         let mask = try XCTUnwrap(layer.mask as? CAGradientLayer)
+         XCTAssertEqual(mask.bounds.width, expanded.width + 2 * (expanded.width + 200))
+@@ -77,6 +114,7 @@
+         XCTAssertEqual(sweep.duration, 1)
+         XCTAssertEqual(sweep.repeatCount, .infinity)
+         XCTAssertEqual((sweep.toValue as? NSNumber)?.doubleValue, Double(expanded.width + 200))
++        #endif
+         XCTAssertTrue(preview.subviews.isEmpty)
+ 
+         let line = try XCTUnwrap(thinking.textItem.lines.first)
+@@ -89,20 +127,26 @@
+         let cell = InstantPageTableCell(text: .plain("Header"), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
+         let layout = layout([.table(title: .empty, rows: [.init(cells: Array(repeating: cell, count: 15))], bordered: true, striped: false, compact: false)])
+         guard case let .table(table)? = layout.items.first, table.isHorizontallyScrollable else { return XCTFail("Missing wide table") }
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         let preview = view.view
+         preview.updateNow()
+         let track = preview.rect(of: try XCTUnwrap(preview.element(id: "track.0")))
+         let thumb = try XCTUnwrap(preview.element(id: "thumb.0"))
++        let start = preview.rect(of: thumb).midX
++        #if os(macOS)
+         func mouse(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+             let location = preview.convert(CGPoint(x: x, y: track.midY), to: nil)
+             return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+         }
+-        let start = preview.rect(of: thumb).midX
+         preview.mouseDown(with: try mouse(.leftMouseDown, x: start))
+         preview.mouseDragged(with: try mouse(.leftMouseDragged, x: start + 27))
+         preview.mouseUp(with: try mouse(.leftMouseUp, x: start + 27))
++        #else
++        _ = window.send(HandedOnEvent(.primaryDown, at: CGPoint(x: start, y: track.midY), in: window))
++        _ = window.send(HandedOnEvent(.primaryDragged, at: CGPoint(x: start + 27, y: track.midY), in: window))
++        _ = window.send(HandedOnEvent(.primaryUp, at: CGPoint(x: start + 27, y: track.midY), in: window))
++        #endif
+         preview.updateNow()
+         XCTAssertEqual(preview.rect(of: thumb).midX, start + 27, accuracy: 0.5)
+     }
+@@ -116,8 +160,8 @@
+         let titleLayout = try XCTUnwrap(table.titleSubLayout)
+         let cellLayout = try XCTUnwrap(table.cells.first?.subLayout)
+         let cellFrame = try XCTUnwrap(table.cells.first?.frame)
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         var confirmations: [Bool] = []
+         view.openUrl = { link, confirm in
+             XCTAssertEqual(link.url, self.url)
+@@ -146,8 +190,8 @@
+         let spoiler = try XCTUnwrap(line.spoilerItems.first)
+         let point = CGPoint(x: table.frame.minX + cell.frame.minX + text.frame.minX + text.textItem.alignedLineFrame(line).minX + spoiler.frame.midX,
+                             y: table.frame.minY + cell.frame.minY + text.frame.minY + spoiler.frame.midY)
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         XCTAssertFalse(text.textItem.isSpoilerRevealed)
+         try mouseDown(view, at: point, in: window)
+         XCTAssertTrue(text.textItem.isSpoilerRevealed)
+@@ -158,8 +202,8 @@
+         let layout = layout([.buttonRow(alignment: .left, buttons: [button])])
+         guard case let .buttonRow(row)? = layout.items.first else { return XCTFail("Missing button row") }
+         let frame = try XCTUnwrap(row.buttons.first).frame.offsetBy(dx: row.frame.minX, dy: row.frame.minY)
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         XCTAssertEqual(tooltip(view, at: CGPoint(x: frame.midX, y: frame.midY)), "https://telegram.org/a b")
+     }
+ 
+@@ -174,14 +218,18 @@
+         }
+         XCTAssertEqual(targets.count, 2)
+         guard targets.count == 2 else { return }
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         var actions: [ReplyMarkupButtonAction] = []
+         view.buttonTapped = { actions.append($0.action) }
+         func mouseUp(at point: CGPoint) throws {
++            #if os(macOS)
+             let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: view.view.convert(point, to: nil),
+                 modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0))
+             view.view.mouseUp(with: event)
++            #else
++            _ = window.send(HandedOnEvent(.primaryUp, at: point, in: window))
++            #endif
+         }
+ 
+         try mouseDown(view, at: targets[0], in: window)
+@@ -195,8 +243,12 @@
+ 
+         try mouseDown(view, at: targets[0], in: window)
+         let slid = CGPoint(x: targets[0].x + 9, y: targets[0].y + 2)
++        #if os(macOS)
+         view.view.mouseDragged(with: try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDragged, location: view.view.convert(slid, to: nil),
+             modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
++        #else
++        _ = window.send(HandedOnEvent(.primaryDragged, at: slid, in: window))
++        #endif
+         try mouseUp(at: slid)
+         XCTAssertEqual(actions, [.url(url), .url(url)])
+ 
+@@ -216,8 +268,8 @@
+         let frame = text.textItem.alignedLineFrame(line)
+         let point = CGPoint(x: table.frame.minX + cell.frame.minX + text.frame.minX + frame.minX + 8,
+                             y: table.frame.minY + cell.frame.minY + text.frame.minY + frame.midY)
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         try mouseDown(view, at: point, in: window, clicks: 2)
+         let wordWidth = line.selectRect.width
+         XCTAssertGreaterThan(wordWidth, 0)
+@@ -245,12 +297,13 @@
+         }
+         guard case let .text(text)? = layout.items.first else { return XCTFail("Missing spoiler text") }
+         let spoiler = try XCTUnwrap(text.textItem.lines.first?.spoilerItems.first)
+-        let (view, window) = try host(layout)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(layout)
++        defer { closeOverlay(window) }
+         try mouseDown(view, at: CGPoint(x: text.frame.minX + spoiler.frame.midX, y: text.frame.minY + spoiler.frame.midY), in: window)
+         XCTAssertEqual(texts(layout).map(\.isSpoilerRevealed), Array(repeating: true, count: 6))
+     }
+ 
++    #if os(macOS)
+     private final class Responder: NSView {
+         var presses = 0
+         var releases = 0
+@@ -262,8 +315,8 @@
+     func testUnclaimedClicksReachTheHostAndClaimedOnesDoNot() throws {
+         let link = RichText.url(text: .plain("Read more"), url: url, webpageId: nil)
+         let sample = layout([.paragraph(.plain("Plain")), .paragraph(link)])
+-        let (view, window) = try host(sample)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(sample)
++        defer { closeOverlay(window) }
+         let parent = Responder(frame: view.view.frame)
+         window.contentView = parent
+         parent.addSubview(view.view)
+@@ -294,8 +347,8 @@
+ 
+     func testPlainClicksInAnExpandedSectionStayInTheArticle() throws {
+         let sample = layout([.paragraph(.plain("Outer words")), .details(title: .plain("Open"), blocks: [.paragraph(.plain("Inner words"))], expanded: true)])
+-        let (view, window) = try host(sample)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(sample)
++        defer { closeOverlay(window) }
+         let parent = Responder(frame: view.view.frame)
+         window.contentView = parent
+         parent.addSubview(view.view)
+@@ -311,11 +364,13 @@
+         XCTAssertFalse(line.selectRect.isEmpty)
+     }
+ 
++    #endif
++
+     func testSectionLinkToAClosedSectionShowsItsTextOverTheLine() throws {
+         let closed = InstantPageBlock.details(title: .plain("More"), blocks: [.paragraph(.anchor(text: .plain("Inside text"), name: "part"))], expanded: false)
+         let sample = layout([.paragraph(.url(text: .plain("Jump"), url: "#part", webpageId: nil)), closed])
+-        let (view, window) = try host(sample)
+-        defer { window.close() }
++        let (view, window) = try overlayHost(sample)
++        defer { closeOverlay(window) }
+         var shown: [(text: String, rect: CGRect)] = []
+         let presenter = LoomTooltip.onShow
+         LoomTooltip.onShow = { region, text, _ in shown.append((text, region.rect)) }
