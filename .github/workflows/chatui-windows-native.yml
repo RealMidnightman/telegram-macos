@@ -53,15 +53,17 @@ jobs:
         run: |
           set -euo pipefail
           loom_pin="$(git ls-tree HEAD -- packages/Loom | awk '$1=="160000" && $2=="commit" { print $3 }')"
-          config_pin="$(git ls-tree HEAD -- submodules/BuildConfig | awk '$1=="160000" && $2=="commit" { print $3 }')"
+          config_pin="$(git rev-parse HEAD:submodules/BuildConfig)"
           [[ "$loom_pin" =~ ^[0-9a-f]{40}$ ]]
           [[ "$config_pin" =~ ^[0-9a-f]{40}$ ]]
           test "$loom_pin" = 2f937cd393fc6c60fe5b44897e75e08e717b80ac
           test "$config_pin" = 8b925044f883f2eb1bc96eb8faa20e118abb5d7d
-          git submodule update --init -- packages/Loom submodules/BuildConfig
+          test "$(git cat-file -t "$config_pin")" = tree
+          git submodule update --init -- packages/Loom
           test "$(git -C packages/Loom rev-parse HEAD)" = "$loom_pin"
-          test "$(git -C submodules/BuildConfig rev-parse HEAD)" = "$config_pin"
-          git submodule status -- packages/Loom submodules/BuildConfig
+          test -z "$(git status --porcelain --untracked-files=no -- submodules/BuildConfig)"
+          git submodule status -- packages/Loom
+          printf 'BuildConfig tree: %s\n' "$config_pin"
       - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
         with:
           swift-version: swift-6.4.4-release
