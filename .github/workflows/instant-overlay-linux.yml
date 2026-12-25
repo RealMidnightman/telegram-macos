@@ -123,7 +123,7 @@ jobs:
           printf '7a78035e43a27c2ed0ae989421d8bd6cd46bd73ffa408e3e4e79db86767bae8e  %s\n' "$stock" | sha256sum -c -
           test -s "$qa/instant-overlay-linux.patch"
           test -s "$qa/expected-linux-tests.txt"
-          printf 'a341aa2b690a9351d0e5053d9d713c0a59d2692c8d6e70791a42ebde6612273c  %s\n97add5d65837cff4fa80f22762df4274d4b94755d70790b7874b80751abc83a1  %s\n' "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" | sha256sum -c -
+          printf '514227b13b94063f264c04444df46b55e7818d4ccf4b6c21c3ff7360a3b3f47f  %s\n85c521b7676a0dc6f763b1f76795096dae944cd03d4493f22c4ae2b8d7bff89a  %s\n' "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" | sha256sum -c -
           sha256sum "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" > "$proof/inputs.sha256"
           git show HEAD:packages/ChatMessageContent/Package.swift > "$proof/stock-Package.swift"
           grep -F 'exclude: portableOnly ? ["InstantPageOverlayTests.swift"] : []' "$proof/stock-Package.swift"
