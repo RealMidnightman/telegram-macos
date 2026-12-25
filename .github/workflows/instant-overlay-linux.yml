@@ -9,7 +9,7 @@ concurrency:
   group: instant-overlay-linux-${{ github.ref }}
   cancel-in-progress: false
 env:
-  UPSTREAM_SHA: 08eb5e0c2c2a3402b96772f400412724ed0f8fd5
+  UPSTREAM_SHA: 0eeaa3be3bd8adb8ed7e250897e0207d50ba4b5e
   PUBLIC_IOS_SHA: d97259c9d03100d284a1a1fe1da3428795872cfc
   SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
   RUST_TOOLCHAIN: '1.96.1'
@@ -51,10 +51,14 @@ jobs:
           mkdir -p "$proof"
           test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
           test "$(git -C ../inputs rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD:packages/ChatMessageContent)" = 2a0a79cc61b46803eea56e7093e527f88e94e903
+          test "$(git rev-parse HEAD:packages/ChatMessageContent)" = 82cac893738eb9531f5bc59d7ed08cfaaa8bb984
           test "$(git rev-parse HEAD:submodules/BuildConfig)" = 8b925044f883f2eb1bc96eb8faa20e118abb5d7d
+          # The app commit pin and documented public dependency mirror are
+          # independently verified; the stock private gitlink is not fetched.
+          test "$(git rev-parse HEAD:submodules/telegram-ios)" = 32c67f0439d687ab81fb288ec40ca7df5f9d5e8b
+          printf '0583bd6027ebabb9659ea6de5e7948d89f52cdec6439bf88d11960df4ede5b27  .gitmodules\n320788bfca7b2ad3016e9849283e93be6996034bcfe5537dcd2b398be9029389  tools/engine/stage.py\n' | sha256sum -c -
           renderer_pin="$(git ls-tree HEAD -- packages/Loom | awk '$1=="160000" && $2=="commit" {print $3}')"
-          test "$renderer_pin" = 2f937cd393fc6c60fe5b44897e75e08e717b80ac
+          test "$renderer_pin" = 5b4996026f149d80a22a91003c4aceae8bc9d79e
           widget_pin="$(git ls-tree HEAD -- third-party/widget-sandbox | awk '$1=="160000" && $2=="commit" {print $3}')"
           test "$widget_pin" = 2af83247afa3e645f0c8d324b1564911dc63653d
           git config --local core.autocrlf false
@@ -121,9 +125,10 @@ jobs:
           qa=../inputs/.github/qa/instant-overlay
           stock=packages/ChatMessageContent/Tests/ChatMessageContentTests/InstantPageOverlayTests.swift
           printf '7a78035e43a27c2ed0ae989421d8bd6cd46bd73ffa408e3e4e79db86767bae8e  %s\n' "$stock" | sha256sum -c -
+          printf '2cd38660c2d163fbb409ffe8ef1a42bae12bad7f2374a5a464458325c74a3941  packages/ChatMessageContent/Package.swift\ne4d517802cc87e7a8403dba53ac411aad5e41e0907bb4f64d944e1331133185c  packages/ChatMessageContent/Tests/ChatMessageContentTests/ArticlePressTests.swift\n' | sha256sum -c -
           test -s "$qa/instant-overlay-linux.patch"
           test -s "$qa/expected-linux-tests.txt"
-          printf '514227b13b94063f264c04444df46b55e7818d4ccf4b6c21c3ff7360a3b3f47f  %s\n85c521b7676a0dc6f763b1f76795096dae944cd03d4493f22c4ae2b8d7bff89a  %s\n' "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" | sha256sum -c -
+          printf '86f6a6f3bf0ea47bdf92773f658b3f22be5853a96719ba8262196d17d31e1357  %s\n85c521b7676a0dc6f763b1f76795096dae944cd03d4493f22c4ae2b8d7bff89a  %s\n' "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" | sha256sum -c -
           sha256sum "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" > "$proof/inputs.sha256"
           git show HEAD:packages/ChatMessageContent/Package.swift > "$proof/stock-Package.swift"
           grep -F 'exclude: portableOnly ? ["InstantPageOverlayTests.swift"] : []' "$proof/stock-Package.swift"
@@ -180,7 +185,21 @@ jobs:
               set -euo pipefail
               export PATH=/opt/qa-rust/bin:$PATH
               xvfb-run -a swift test list --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" 2>&1 | tee "$PROOF/discovered.log"
-              xvfb-run -a swift test --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" --filter InstantPageOverlayTests 2>&1 | tee "$PROOF/overlay.log"
+              # Run the stock portable parent-responder fixture before the
+              # overlay suite. Record both results even when the fixture fails.
+              baseline_status=0
+              if xvfb-run -a swift test --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" --filter ArticlePressTests 2>&1 | tee "$PROOF/article-press-baseline.log"; then
+                if ! grep -Eq "ArticlePressTests\.testAPressBesideTheTextReachesTheParentOnce. passed" "$PROOF/article-press-baseline.log" || ! grep -Eq "Executed 1 tests?, with 0 failures" "$PROOF/article-press-baseline.log"; then
+                  echo "Expected stock ArticlePress test did not pass exactly once" >&2
+                  baseline_status=1
+                fi
+              else
+                baseline_status=$?
+              fi
+              overlay_status=0
+              xvfb-run -a swift test --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" --filter InstantPageOverlayTests 2>&1 | tee "$PROOF/overlay.log" || overlay_status=$?
+              printf "article_press_status=%s\noverlay_status=%s\n" "$baseline_status" "$overlay_status" | tee "$PROOF/test-exit-status.txt"
+              test "$baseline_status" -eq 0 && test "$overlay_status" -eq 0
             '
       - name: Verify every expected overlay test actually passed
         run: |
