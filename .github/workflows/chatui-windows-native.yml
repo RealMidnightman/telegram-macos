@@ -1,0 +1,183 @@
+name: Native Windows ChatUI qualification
+"on":
+  push:
+    branches: [midnight/chatui-windows-proof-ci]
+    paths: [.github/workflows/chatui-windows-native.yml]
+permissions:
+  contents: read
+env:
+  UPSTREAM_SHA: fafb04d1b055b6c27fc7bde33f5056efa7272778
+  PUBLIC_IOS_SHA: d97259c9d03100d284a1a1fe1da3428795872cfc
+  TELEGRAM_ENGINE: 'D:/chatui-engine'
+  CLIENT_NATIVE_LIBRARY: 'D:/chatui-engine/native/target/release'
+  SWIFT_SCRATCH: 'D:/chatui-build'
+  PYTHONUTF8: '1'
+  GIT_CONFIG_COUNT: '4'
+  GIT_CONFIG_KEY_0: core.longpaths
+  GIT_CONFIG_VALUE_0: 'true'
+  GIT_CONFIG_KEY_1: url.https://github.com/.insteadOf
+  GIT_CONFIG_VALUE_1: 'git@github.com:'
+  GIT_CONFIG_KEY_2: core.autocrlf
+  GIT_CONFIG_VALUE_2: 'false'
+  GIT_CONFIG_KEY_3: core.symlinks
+  GIT_CONFIG_VALUE_3: 'true'
+jobs:
+  verify:
+    if: >-
+      github.repository == 'RealMidnightman/telegram-macos' &&
+      github.repository_owner == 'RealMidnightman' &&
+      github.actor == 'RealMidnightman' &&
+      github.triggering_actor == 'RealMidnightman' &&
+      github.ref == 'refs/heads/midnight/chatui-windows-proof-ci' &&
+      github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.UPSTREAM_SHA }}
+          persist-credentials: false
+          path: checkout
+      - name: Confirm full baseline
+        run: |
+          set -euo pipefail
+          [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          python -B -c "import json; assert 'ChatUI' in json.load(open('tools/lint-linux.baseline.json'))['packages'], 'Awaiting maintainer sync'"
+      - name: Stock pinned dependencies
+        run: |
+          set -euo pipefail
+          loom_pin="$(git ls-tree HEAD -- packages/Loom | awk '$1=="160000" && $2=="commit" { print $3 }')"
+          config_pin="$(git ls-tree HEAD -- submodules/BuildConfig | awk '$1=="160000" && $2=="commit" { print $3 }')"
+          [[ "$loom_pin" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$config_pin" =~ ^[0-9a-f]{40}$ ]]
+          git submodule update --init -- packages/Loom submodules/BuildConfig
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$loom_pin"
+          test "$(git -C submodules/BuildConfig rev-parse HEAD)" = "$config_pin"
+          git submodule status -- packages/Loom submodules/BuildConfig
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          installer-args: 'OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1'
+      - name: Select official NoAsserts native toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:LOCALAPPDATA 'Programs\Swift\Toolchains\6.4.4+NoAsserts\usr\bin'
+          foreach ($name in @('swift.exe','swiftc.exe','swift-frontend.exe')) { if (-not (Test-Path (Join-Path $bin $name))) { throw "Missing NoAsserts binary $name" } }
+          $env:Path = "$bin;$env:Path"
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $swift = swift --version
+          if ($LASTEXITCODE -or ($swift -join "`n") -notmatch 'Swift version 6\.4\.4' -or ($swift -join "`n") -notmatch 'x86_64.*windows') { throw 'Unsupported Swift toolchain' }
+          $swift
+      - name: Checkout documented public engine sources
+        run: |
+          set -euo pipefail
+          swift --version
+          cargo --version
+          [[ "$PUBLIC_IOS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$PUBLIC_IOS_SHA"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$PUBLIC_IOS_SHA"
+          mtproto_pin="$(git -C submodules/telegram-ios ls-tree HEAD -- third-party/mtproto-engine | awk '$1=="160000" && $2=="commit" { print $3 }')"
+          [[ "$mtproto_pin" =~ ^[0-9a-f]{40}$ ]]
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+          test "$(git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD)" = "$mtproto_pin"
+      - name: Stage real engine and build native library
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $proof = Join-Path $env:RUNNER_TEMP 'chatui-proof'
+          New-Item -ItemType Directory -Force $proof | Out-Null
+          $swiftPath = (Get-Command swift).Source
+          if ($swiftPath -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]' -or (Get-Command swiftc).Source -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]') { throw 'Wrong Swift compiler' }
+          $rust = rustc -Vv
+          if ($LASTEXITCODE -or ($rust -join "`n") -notmatch 'host: x86_64-pc-windows-msvc') { throw 'Wrong Rust target' }
+          $rustVersion = [regex]::Match(($rust -join "`n"), 'release: (\d+\.\d+\.\d+)')
+          if (-not $rustVersion.Success -or [version]$rustVersion.Groups[1].Value -lt [version]'1.96.1') { throw 'Rust version below documented minimum' }
+          @($swiftPath, (swift --version), $rust) | Out-File "$proof/toolchain.log" -Encoding utf8
+          python -B tools/engine/stage.py $env:TELEGRAM_ENGINE *> "$proof/stage.log"
+          $status = $LASTEXITCODE
+          Get-Content "$proof/stage.log" -Tail 40
+          if ($status -or -not (Test-Path "$env:TELEGRAM_ENGINE/Package.swift")) { throw 'Engine stage failed' }
+          Push-Location $env:TELEGRAM_ENGINE
+          try {
+            cargo build --release --locked --manifest-path native/Cargo.toml *> "$proof/rust.log"
+            $status = $LASTEXITCODE
+          } finally { Pop-Location }
+          Get-Content "$proof/rust.log" -Tail 40
+          if ($status) { throw 'Native library build failed' }
+          $native = Get-Item "$env:CLIENT_NATIVE_LIBRARY/client_native.lib"
+          if ($native.Length -eq 0) { throw 'Empty native library' }
+          Get-FileHash $native.FullName -Algorithm SHA256 | Format-List | Out-File "$proof/native-lib.sha256"
+      - name: Verify actual package and build all tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $proof = Join-Path $env:RUNNER_TEMP 'chatui-proof'
+          swift package --package-path packages/ChatUI dump-package > "$proof/manifest.json"
+          if ($LASTEXITCODE) { throw 'Manifest failed' }
+          $graph = Get-Content -Raw "$proof/manifest.json" | ConvertFrom-Json
+          if ('ChatUI' -notin $graph.products.name -or 'ChatUI' -notin $graph.targets.name -or 'ChatUITests' -notin $graph.targets.name -or 'ChatPeerRulesTests' -notin $graph.targets.name -or 'ChatPollRulesTests' -notin $graph.targets.name) { throw 'Full ChatUI graph missing' }
+          if (-not (Test-Path packages/ChatUI/Sources/ChatUI)) { throw 'Actual ChatUI source missing' }
+          swift build --build-tests --package-path packages/ChatUI --scratch-path $env:SWIFT_SCRATCH -j 4 -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH *> "$proof/build.log"
+          $status = $LASTEXITCODE
+          Get-Content "$proof/build.log" -Tail 80
+          if ($status) { throw "Native build failed ($status)" }
+      - name: List and run all tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $proof = Join-Path $env:RUNNER_TEMP 'chatui-proof'
+          $argsList = @('--skip-build','--package-path','packages/ChatUI','--scratch-path',$env:SWIFT_SCRATCH,'-Xcxx','-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH')
+          swift test list @argsList *> "$proof/test-list.log"
+          $status = $LASTEXITCODE
+          Get-Content "$proof/test-list.log"
+          if ($status) { throw 'Test discovery failed' }
+          swift test @argsList *> "$proof/test.log"
+          $status = $LASTEXITCODE
+          Get-Content "$proof/test.log" -Tail 100
+          if ($status) { throw "Full tests failed ($status)" }
+      - name: Verify test evidence
+        run: |
+          set -euo pipefail
+          proof="$(cygpath -u "$RUNNER_TEMP")/chatui-proof"
+          python -B - "$proof/test-list.log" "$proof/test.log" <<'PY'
+          import re, sys
+          from pathlib import Path
+          def log(path):
+              return re.sub(r'\x1b\[[0-9;]*m', '', Path(path).read_text(encoding='utf-8-sig', errors='replace'))
+          listed = re.findall(r'^([\w.]+)/(test\w+)\s*$', log(sys.argv[1]), re.M)
+          assert len(listed) == len(set(listed)), 'Duplicate discovery'
+          discovered = set(listed)
+          for module in ('ChatUITests','ChatPeerRulesTests','ChatPollRulesTests'):
+              assert any(cls.startswith(module + '.') for cls, _ in discovered), f'No {module} discovered'
+          executed = {}
+          for cls, method, status in re.findall(r"""Test Case ['"](?:-\[)?([\w.]+)[. ](test\w+)\]?['"] (passed|failed|skipped)\b""", log(sys.argv[2])):
+              match = [(c, m) for c, m in discovered if m == method and (cls == c or cls == c.rsplit('.',1)[-1])]
+              assert len(match) == 1, ('Unexpected/ambiguous execution',cls,method,match)
+              key = match[0]
+              assert key not in executed, ('Duplicate execution',key)
+              assert status == 'passed', ('Nonpass test',key,status)
+              executed[key] = status
+          assert set(executed) == discovered, ('Missing test evidence', discovered-set(executed))
+          print(f'Confirmed {len(discovered)} executed and passed XCTest methods')
+          PY
+          test -z "$(git status --porcelain --untracked-files=no -- packages/Loom submodules/BuildConfig)"
+      - name: Upload native evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: chatui-windows-proof
+          path: ${{ runner.temp }}/chatui-proof/
+          retention-days: 1
+          if-no-files-found: ignore
