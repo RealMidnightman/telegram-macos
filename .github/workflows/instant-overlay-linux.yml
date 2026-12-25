@@ -1,0 +1,229 @@
+name: Linux native InstantPageOverlay proof
+"on":
+  push:
+    branches: [midnight/instant-overlay-linux-proof-ci]
+    paths: [.github/workflows/instant-overlay-linux.yml]
+permissions:
+  contents: read
+concurrency:
+  group: instant-overlay-linux-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  UPSTREAM_SHA: 08eb5e0c2c2a3402b96772f400412724ed0f8fd5
+  PUBLIC_IOS_SHA: d97259c9d03100d284a1a1fe1da3428795872cfc
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+  RUST_TOOLCHAIN: '1.96.1'
+jobs:
+  native:
+    if: >-
+      github.repository == 'RealMidnightman/telegram-macos' &&
+      github.repository_owner == 'RealMidnightman' &&
+      github.actor == 'RealMidnightman' &&
+      github.triggering_actor == 'RealMidnightman' &&
+      github.ref == 'refs/heads/midnight/instant-overlay-linux-proof-ci' &&
+      github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: RealMidnightman/telegram-macos
+          ref: ${{ github.sha }}
+          path: inputs
+          persist-credentials: false
+          sparse-checkout: |
+            .github/qa/instant-overlay/
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: checkout
+          persist-credentials: false
+          submodules: false
+      - name: Confirm exact source and documented dependencies
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          mkdir -p "$proof"
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test "$(git -C ../inputs rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:packages/ChatMessageContent)" = 2a0a79cc61b46803eea56e7093e527f88e94e903
+          test "$(git rev-parse HEAD:submodules/BuildConfig)" = 8b925044f883f2eb1bc96eb8faa20e118abb5d7d
+          renderer_pin="$(git ls-tree HEAD -- packages/Loom | awk '$1=="160000" && $2=="commit" {print $3}')"
+          test "$renderer_pin" = 2f937cd393fc6c60fe5b44897e75e08e717b80ac
+          widget_pin="$(git ls-tree HEAD -- third-party/widget-sandbox | awk '$1=="160000" && $2=="commit" {print $3}')"
+          test "$widget_pin" = 2af83247afa3e645f0c8d324b1564911dc63653d
+          git config --local core.autocrlf false
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$renderer_pin"
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C third-party/widget-sandbox rev-parse HEAD)" = "$widget_pin"
+          test -f third-party/widget-sandbox/Package.swift
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$PUBLIC_IOS_SHA"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$PUBLIC_IOS_SHA"
+          native_pin="$(git -C submodules/telegram-ios ls-tree HEAD -- third-party/mtproto-engine | awk '$1=="160000" && $2=="commit" {print $3}')"
+          test "$native_pin" = 21baadcd1cf22e088d8310c0d86767efb5abff77
+          git -C submodules/telegram-ios -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- third-party/mtproto-engine
+          test "$(git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD)" = "$native_pin"
+          printf '%s\n' "$UPSTREAM_SHA" "$PUBLIC_IOS_SHA" "$renderer_pin" "$widget_pin" "$native_pin" "$GITHUB_SHA" > "$proof/pins.txt"
+      - name: Prepare pinned Swift and normal Linux build tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rust_path="$(dirname "$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)")/.."
+          test -x "$rust_path/bin/cargo"
+          printf 'CI_RUST_PATH=%s\n' "$(realpath "$rust_path")" >> "$GITHUB_ENV"
+          docker pull --quiet "$SWIFT_IMAGE"
+          docker build --pull=false -t instant-overlay-native - <<EOF
+          FROM $SWIFT_IMAGE
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              python3 ca-certificates git pkg-config cmake ninja-build clang build-essential \
+              libasound2-dev libssl-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+              libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+              libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
+              libfontconfig1-dev libfreetype6-dev fonts-dejavu-core libgl1-mesa-dri \
+              xvfb xauth && rm -rf /var/lib/apt/lists/*
+          EOF
+      - name: Stage and build the unmodified official engine
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          mkdir -p "$RUNNER_TEMP/instant-home" "$RUNNER_TEMP/instant-cargo" "$RUNNER_TEMP/instant-build"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/instant-home" -e CARGO_HOME="$RUNNER_TEMP/instant-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/instant-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/instant-engine/native/target/release" \
+            -e PROOF="$proof" instant-overlay-native bash -c '
+              set -euo pipefail
+              export PATH=/opt/qa-rust/bin:$PATH
+              swift --version | tee "$PROOF/swift.log"
+              grep -q "Swift version 6.4.4" "$PROOF/swift.log"
+              rustc -Vv | tee "$PROOF/rustc.log"
+              grep -q "host: x86_64-unknown-linux-gnu" "$PROOF/rustc.log"
+              python3 -B tools/engine/stage.py "$TELEGRAM_ENGINE" 2>&1 | tee "$PROOF/stage.log"
+              test -f "$TELEGRAM_ENGINE/Package.swift"
+              (cd "$TELEGRAM_ENGINE" && cargo build --release --locked --manifest-path native/Cargo.toml) 2>&1 | tee "$PROOF/native.log"
+              test -s "$CLIENT_NATIVE_LIBRARY/libclient_native.a"
+              sha256sum "$CLIENT_NATIVE_LIBRARY/libclient_native.a" > "$PROOF/native-lib.sha256"
+            '
+      - name: Apply only reviewed package-local test port
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          qa=../inputs/.github/qa/instant-overlay
+          stock=packages/ChatMessageContent/Tests/ChatMessageContentTests/InstantPageOverlayTests.swift
+          printf '7a78035e43a27c2ed0ae989421d8bd6cd46bd73ffa408e3e4e79db86767bae8e  %s\n' "$stock" | sha256sum -c -
+          test -s "$qa/instant-overlay-linux.patch"
+          test -s "$qa/expected-linux-tests.txt"
+          printf 'a341aa2b690a9351d0e5053d9d713c0a59d2692c8d6e70791a42ebde6612273c  %s\n97add5d65837cff4fa80f22762df4274d4b94755d70790b7874b80751abc83a1  %s\n' "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" | sha256sum -c -
+          sha256sum "$qa/instant-overlay-linux.patch" "$qa/expected-linux-tests.txt" > "$proof/inputs.sha256"
+          git show HEAD:packages/ChatMessageContent/Package.swift > "$proof/stock-Package.swift"
+          grep -F 'exclude: portableOnly ? ["InstantPageOverlayTests.swift"] : []' "$proof/stock-Package.swift"
+          git apply --check "$qa/instant-overlay-linux.patch"
+          git apply --index "$qa/instant-overlay-linux.patch"
+          git diff --cached --check
+          python3 -B - "$qa/expected-linux-tests.txt" <<'PY'
+          import re, sys, subprocess
+          from pathlib import Path
+          changed = subprocess.check_output(['git','diff','--cached','--name-only','--','.',':!submodules/telegram-ios'], text=True).splitlines()
+          assert changed and 'packages/ChatMessageContent/Package.swift' in changed, changed
+          assert all(x.startswith('packages/ChatMessageContent/') for x in changed), changed
+          expected = Path(sys.argv[1]).read_text().splitlines()
+          assert expected and len(expected) == len(set(expected)), expected
+          assert all(re.fullmatch(r'test[A-Za-z0-9_]+', x) for x in expected), expected
+          PY
+          git diff --cached --stat -- packages/ChatMessageContent | tee "$proof/diff-stat.txt"
+          git diff --cached --binary -- packages/ChatMessageContent > "$proof/test-port.diff"
+      - name: Build real ChatMessageContent target and tests
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/instant-home" -e CARGO_HOME="$RUNNER_TEMP/instant-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/instant-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/instant-engine/native/target/release" \
+            -e SWIFT_SCRATCH="$RUNNER_TEMP/instant-build" -e PROOF="$proof" \
+            instant-overlay-native bash -c '
+              set -euo pipefail
+              export PATH=/opt/qa-rust/bin:$PATH
+              swift package --package-path packages/ChatMessageContent dump-package > "$PROOF/manifest.json"
+              python3 -B - "$PROOF/manifest.json" <<"PY"
+          import json, sys
+          d=json.load(open(sys.argv[1])); products={x["name"] for x in d["products"]}; targets={x["name"]:x for x in d["targets"]}
+          assert "ChatMessageContent" in products and "ChatMessageContent" in targets and "ChatMessageContentTests" in targets
+          assert "InstantPageOverlayTests.swift" not in targets["ChatMessageContentTests"]["exclude"]
+          PY
+              swift build --build-tests --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" -j 4 2>&1 | tee "$PROOF/build.log"
+            '
+      - name: Discover and execute actual native overlay tests
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/instant-home" -e CARGO_HOME="$RUNNER_TEMP/instant-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/instant-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/instant-engine/native/target/release" \
+            -e SWIFT_SCRATCH="$RUNNER_TEMP/instant-build" -e PROOF="$proof" \
+            instant-overlay-native bash -c '
+              set -euo pipefail
+              export PATH=/opt/qa-rust/bin:$PATH
+              xvfb-run -a swift test list --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" 2>&1 | tee "$PROOF/discovered.log"
+              xvfb-run -a swift test --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" --filter InstantPageOverlayTests 2>&1 | tee "$PROOF/overlay.log"
+            '
+      - name: Verify every expected overlay test actually passed
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          python3 -B - ../inputs/.github/qa/instant-overlay/expected-linux-tests.txt "$proof/discovered.log" "$proof/overlay.log" <<'PY'
+          import re,sys
+          from pathlib import Path
+          from collections import Counter
+          def read(p): return re.sub(r'\x1b\[[0-9;]*m','',Path(p).read_text(errors='replace'))
+          expected=Counter(read(sys.argv[1]).splitlines())
+          discovered=Counter(re.findall(r'^ChatMessageContentTests\.InstantPageOverlayTests/(test\w+)\s*$',read(sys.argv[2]),re.M))
+          assert expected and discovered == expected, (expected,discovered)
+          output=read(sys.argv[3])
+          outcomes=re.findall(r"Test Case ['\"](?:-\[)?(?:[\w]+\.)*InstantPageOverlayTests[. ](test\w+)\]?['\"] (passed|failed|skipped)\b",output)
+          assert Counter(name for name,status in outcomes if status=='passed')==expected, outcomes
+          assert len(outcomes)==sum(expected.values()) and all(status=='passed' for _,status in outcomes), outcomes
+          assert not re.search(r'\b(?:error:|fatal error:|unexpected signal\b|crashed\b)',output,re.I), output[-3000:]
+          assert re.search(rf'Executed {sum(expected.values())} tests?, with 0 failures',output), output[-3000:]
+          print(f'Native Linux InstantPageOverlayTests: {sum(expected.values())}/{sum(expected.values())} passed; none skipped')
+          PY
+          test -z "$(git status --porcelain --untracked-files=no -- packages/Loom submodules/BuildConfig third-party/widget-sandbox)"
+      - name: Full package regression suite (separate from overlay proof)
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/instant-overlay-proof"
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/instant-home" -e CARGO_HOME="$RUNNER_TEMP/instant-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/instant-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/instant-engine/native/target/release" \
+            -e SWIFT_SCRATCH="$RUNNER_TEMP/instant-build" -e PROOF="$proof" \
+            instant-overlay-native bash -c '
+              set -euo pipefail
+              export PATH=/opt/qa-rust/bin:$PATH
+              xvfb-run -a swift test --skip-build --package-path packages/ChatMessageContent --scratch-path "$SWIFT_SCRATCH" 2>&1 | tee "$PROOF/full-package.log"
+            '
+      - name: Upload native evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: instant-overlay-linux-proof
+          path: ${{ runner.temp }}/instant-overlay-proof/
+          retention-days: 1
+          if-no-files-found: ignore
