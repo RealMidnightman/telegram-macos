@@ -1,0 +1,298 @@
+name: Linux native article edit refusal A/B proof
+"on":
+  push:
+    branches: [midnight/article-edit-proof-ci]
+    paths: [.github/workflows/article-edit-native.yml]
+permissions:
+  contents: read
+concurrency:
+  group: article-edit-linux-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  UPSTREAM_SHA: 0eeaa3be3bd8adb8ed7e250897e0207d50ba4b5e
+  PUBLIC_IOS_SHA: d97259c9d03100d284a1a1fe1da3428795872cfc
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+  RUST_TOOLCHAIN: '1.96.1'
+jobs:
+  native:
+    if: >-
+      github.repository == 'RealMidnightman/telegram-macos' &&
+      github.repository_owner == 'RealMidnightman' &&
+      github.actor == 'RealMidnightman' &&
+      github.triggering_actor == 'RealMidnightman' &&
+      github.ref == 'refs/heads/midnight/article-edit-proof-ci' &&
+      github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: RealMidnightman/telegram-macos
+          ref: ${{ github.sha }}
+          path: inputs
+          persist-credentials: false
+          sparse-checkout: |
+            .github/qa/article-edit/
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: checkout
+          persist-credentials: false
+          submodules: false
+      - name: Confirm exact source and documented dependencies
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          mkdir -p "$proof"
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test "$(git -C ../inputs rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:packages/ChatUI)" = 9dce706d90b67ae95819a33b241d4d0582604123
+          test "$(git rev-parse HEAD:submodules/BuildConfig)" = 8b925044f883f2eb1bc96eb8faa20e118abb5d7d
+          renderer_pin="$(git ls-tree HEAD -- packages/Loom | awk '$1=="160000" && $2=="commit" {print $3}')"
+          test "$renderer_pin" = 5b4996026f149d80a22a91003c4aceae8bc9d79e
+          widget_pin="$(git ls-tree HEAD -- third-party/widget-sandbox | awk '$1=="160000" && $2=="commit" {print $3}')"
+          test "$widget_pin" = 2af83247afa3e645f0c8d324b1564911dc63653d
+          git config --local core.autocrlf false
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- packages/Loom
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$renderer_pin"
+          git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C third-party/widget-sandbox rev-parse HEAD)" = "$widget_pin"
+          test -f third-party/widget-sandbox/Package.swift
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(git rev-parse HEAD:submodules/telegram-ios)" = 32c67f0439d687ab81fb288ec40ca7df5f9d5e8b
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$PUBLIC_IOS_SHA"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$PUBLIC_IOS_SHA"
+          native_pin="$(git -C submodules/telegram-ios ls-tree HEAD -- third-party/mtproto-engine | awk '$1=="160000" && $2=="commit" {print $3}')"
+          test "$native_pin" = 21baadcd1cf22e088d8310c0d86767efb5abff77
+          git -C submodules/telegram-ios -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- third-party/mtproto-engine
+          test "$(git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD)" = "$native_pin"
+          printf '%s\n' "$UPSTREAM_SHA" "$PUBLIC_IOS_SHA" "$renderer_pin" "$widget_pin" "$native_pin" "$GITHUB_SHA" > "$proof/pins.txt"
+      - name: Prepare pinned Swift and normal Linux build tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rust_path="$(dirname "$(rustup which --toolchain "$RUST_TOOLCHAIN" rustc)")/.."
+          test -x "$rust_path/bin/cargo"
+          printf 'CI_RUST_PATH=%s\n' "$(realpath "$rust_path")" >> "$GITHUB_ENV"
+          docker pull --quiet "$SWIFT_IMAGE"
+          docker build --pull=false -t article-edit-native - <<EOF
+          FROM $SWIFT_IMAGE
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              python3 ca-certificates git pkg-config cmake ninja-build clang build-essential \
+              libasound2-dev libssl-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+              libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+              libxkbcommon-x11-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers \
+              libfontconfig1-dev libfreetype6-dev fonts-dejavu-core libgl1-mesa-dri \
+              xvfb xauth && rm -rf /var/lib/apt/lists/*
+          EOF
+      - name: Stage and build the unmodified official engine
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          mkdir -p "$RUNNER_TEMP/article-home" "$RUNNER_TEMP/article-cargo" "$RUNNER_TEMP/article-build"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/article-home" -e CARGO_HOME="$RUNNER_TEMP/article-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/article-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/article-engine/native/target/release" \
+            -e PROOF="$proof" article-edit-native bash -c '
+              set -euo pipefail
+              export PATH=/opt/qa-rust/bin:$PATH
+              swift --version | tee "$PROOF/swift.log"
+              grep -q "Swift version 6.4.4" "$PROOF/swift.log"
+              rustc -Vv | tee "$PROOF/rustc.log"
+              grep -q "host: x86_64-unknown-linux-gnu" "$PROOF/rustc.log"
+              python3 -B tools/engine/stage.py "$TELEGRAM_ENGINE" 2>&1 | tee "$PROOF/stage.log"
+              test -f "$TELEGRAM_ENGINE/Package.swift"
+              (cd "$TELEGRAM_ENGINE" && cargo build --release --locked --manifest-path native/Cargo.toml) 2>&1 | tee "$PROOF/native.log"
+              test -s "$CLIENT_NATIVE_LIBRARY/libclient_native.a"
+              sha256sum "$CLIENT_NATIVE_LIBRARY/libclient_native.a" > "$PROOF/native-lib.sha256"
+            '
+      - name: Validate exact QA inputs and add only real regression test
+        run: |
+          set -euo pipefail
+          test "$(git -C ../inputs rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = refs/heads/midnight/article-edit-proof-ci
+          original=packages/ChatUI/Sources/ChatUI/RichTextEditorSession.swift
+          test_file=packages/ChatUI/Tests/ChatUITests/ChatArticleEditSubmissionTests.swift
+          qa=../inputs/.github/qa/article-edit
+          proof="$RUNNER_TEMP/article-edit-proof"
+          test ! -e "$test_file"
+          python3 -B - "$original" "$qa/ChatArticleEditSubmissionTests.swift" "$qa/RichTextEditorSession.patch" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          hashes = ('5769c0c26f9fac0cd78ed165e994db1da9bed6f2e0f97066ca993f740f86a352',
+                    '2b3a0fcb226cf2b47cb2c0e865ec53fce947a54ec8f99ce0ced4f6ffe2d62157',
+                    '5855a21e5ecfc0b0e5c0c7e9979ffb9e2d30efcdf0f8ebe9c9965952b89b407e')
+          for name, expected in zip(sys.argv[1:], hashes):
+              actual = hashlib.sha256(Path(name).read_bytes()).hexdigest()
+              assert actual == expected, (name, actual, expected)
+              print(actual, name)
+          PY
+          printf '%s  %s\n' \
+            4f2989b8e68d184a284480ed7a62b98a4216bc7c973f8cbb0f331918ab8a6eba packages/ChatUI/Package.swift \
+            f77988bfe752b2e095921fb12a3ac576fb631f8efda60dde552e829a872062cb packages/ChatUI/Tests/ChatUITests/ChatTestFixtures.swift \
+            8af1d9b517a2e90ceb60cb37b31df7a7169b2aeba5c1b8062fa649174d6ab6f3 packages/ChatUI/Tests/ChatUITests/ChatTestSupport.swift \
+            7aefbab476452f26f1195f89a229e77e609c01c68757fe919bac2cabd2964f91 packages/ChatUI/Tests/ChatUITests/ChatHistoryMediaModeTests.swift \
+            e5e94345247111042d0ba41c1f59c41e2ff0bd4bbc0ac5733be3883678f9015e packages/ChatUI/Sources/ChatUI/ChatUIHooks.swift | sha256sum -c -
+          python3 -B -c 'import json; assert "ChatUI" in json.load(open("tools/lint-linux.baseline.json"))["packages"]'
+          git apply --check "$qa/RichTextEditorSession.patch"
+          cp "$qa/ChatArticleEditSubmissionTests.swift" "$test_file"
+          test -z "$(git diff --name-only -- packages/ChatUI)"
+          git status --porcelain -- packages/ChatUI > "$proof/stock-source-status.txt"
+          printf '%s\n' "$UPSTREAM_SHA" "$PUBLIC_IOS_SHA" "$GITHUB_SHA" > "$proof/qa-input-pins.txt"
+      - name: Build stock actual article editor with added real regression test
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          docker run --rm -i --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/article-home" -e CARGO_HOME="$RUNNER_TEMP/article-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/article-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/article-engine/native/target/release" \
+            -e SWIFT_SCRATCH="$RUNNER_TEMP/article-build" -e PROOF="$proof" \
+            article-edit-native bash -s <<'NATIVE'
+          set -euo pipefail
+          export PATH=/opt/qa-rust/bin:$PATH
+          swift package --package-path packages/ChatUI dump-package > "$PROOF/manifest.json"
+          python3 -B - "$PROOF/manifest.json" <<'PY'
+          import json,sys
+          j=json.load(open(sys.argv[1])); products={x['name'] for x in j['products']}; targets={x['name']:x for x in j['targets']}
+          assert 'ChatUI' in products and 'ChatUI' in targets and 'ChatUITests' in targets
+          assert 'ChatArticleEditSubmissionTests.swift' not in targets['ChatUITests']['exclude']
+          PY
+          swift build --build-tests --package-path packages/ChatUI --scratch-path "$SWIFT_SCRATCH" -j 4 2>&1 | tee "$PROOF/stock-build.log"
+          NATIVE
+      - name: Run original stock editor rejection regression
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          docker run --rm -i --network none --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/article-home" -e CARGO_HOME="$RUNNER_TEMP/article-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/article-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/article-engine/native/target/release" \
+            -e SWIFT_SCRATCH="$RUNNER_TEMP/article-build" -e PROOF="$proof" \
+            article-edit-native bash -s <<'NATIVE'
+          set -euo pipefail
+          export PATH=/opt/qa-rust/bin:$PATH
+          xvfb-run -a swift test list --skip-build --package-path packages/ChatUI --scratch-path "$SWIFT_SCRATCH" 2>&1 | tee "$PROOF/stock-list.log"
+          status=0
+          xvfb-run -a swift test --skip-build --package-path packages/ChatUI --scratch-path "$SWIFT_SCRATCH" --filter 'ChatHistoryMediaModeTests/testArticleRejectionErrorAndEmptyCompletionKeepDraftAndPermitRetry$' 2>&1 | tee "$PROOF/stock-red.log" || status=$?
+          printf '%s\n' "$status" > "$PROOF/stock-red-exit.txt"
+          test "$status" -eq 1
+          NATIVE
+      - name: Require exactly the intended stock rejection failure
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          python3 -B - "$proof/stock-list.log" "$proof/stock-red.log" "$proof/stock-red-exit.txt" <<'PY'
+          import re, sys
+          from pathlib import Path
+          def log(path):
+              return re.sub(r'\x1b\[[0-9;]*m', '', Path(path).read_text(encoding='utf-8-sig', errors='replace'))
+          tests = {
+              'testArticleRejectionErrorAndEmptyCompletionKeepDraftAndPermitRetry',
+              'testArticlePreparedSnapshotCannotSubmitStaleEditorBlocks',
+              'testArticleCancelBeforeReplyDoesNotClearReopenedEdit',
+              'testArticleSuccessForOlderContentCannotDiscardTextTypedDuringRequest'
+          }
+          discovered = re.findall(r'^([\w.]+)/(test\w+)\s*$', log(sys.argv[1]), re.M)
+          for method in tests:
+              assert discovered.count(('ChatUITests.ChatHistoryMediaModeTests', method)) == 1, ('Missing/duplicate discovered method', method)
+          assert log(sys.argv[3]).strip() == '1', 'Not a normal failed test exit'
+          red = log(sys.argv[2])
+          expected = 'testArticleRejectionErrorAndEmptyCompletionKeepDraftAndPermitRetry'
+          outcomes = re.findall(r"""Test Case ['"](?:-\[)?([\w.]+)[. ](test\w+)\]?['"] (passed|failed|skipped)\b""", red)
+          assert len(outcomes) == 1 and outcomes[0][0].split('.')[-1] == 'ChatHistoryMediaModeTests' and outcomes[0][1:] == (expected, 'failed'), ('Unexpected stock outcomes', outcomes)
+          errors = [line for line in red.splitlines() if re.search(r'\berror:', line, re.I)]
+          marker = 'article-refusal: refused edit left the original session closed'
+          assert len(errors) == 1 and marker in errors[0] and expected in errors[0], ('Unexpected stock assertion errors', errors)
+          assert re.search(r'Executed 1 test[s]?, with 1 failure[s]? \(0 unexpected\)', red), 'No normal one-test failed summary'
+          print('Stock real EditorSession: confirmed exactly one expected refusal/closed-session failure.')
+          PY
+      - name: Apply only verified article editor patch after stock red
+        run: |
+          set -euo pipefail
+          qa=../inputs/.github/qa/article-edit
+          proof="$RUNNER_TEMP/article-edit-proof"
+          git apply --check "$qa/RichTextEditorSession.patch"
+          git apply "$qa/RichTextEditorSession.patch"
+          test "$(git diff --name-only -- packages/ChatUI)" = packages/ChatUI/Sources/ChatUI/RichTextEditorSession.swift
+          git diff --check -- packages/ChatUI
+          python3 -B - <<'PY'
+          import hashlib
+          from pathlib import Path
+          actual = hashlib.sha256(Path('packages/ChatUI/Sources/ChatUI/RichTextEditorSession.swift').read_bytes()).hexdigest()
+          assert actual == '796b9d02c2e4cc2b75262cc8905fdea91fb02e8486b3d4e3e0d4b7d5df73c50a', actual
+          PY
+          git diff -- packages/ChatUI > "$proof/applied-source.patch"
+          git status --porcelain -- packages/ChatUI > "$proof/patched-source-status.txt"
+      - name: Rebuild actual patched package and run all four article regressions
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          docker run --rm -i --network none --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -v "$CI_RUST_PATH:/opt/qa-rust:ro" -w "$PWD" \
+            -e HOME="$RUNNER_TEMP/article-home" -e CARGO_HOME="$RUNNER_TEMP/article-cargo" \
+            -e TELEGRAM_ENGINE="$RUNNER_TEMP/article-engine" \
+            -e CLIENT_NATIVE_LIBRARY="$RUNNER_TEMP/article-engine/native/target/release" \
+            -e SWIFT_SCRATCH="$RUNNER_TEMP/article-build" -e PROOF="$proof" \
+            article-edit-native bash -s <<'NATIVE'
+          set -euo pipefail
+          export PATH=/opt/qa-rust/bin:$PATH
+          swift build --build-tests --package-path packages/ChatUI --scratch-path "$SWIFT_SCRATCH" -j 4 2>&1 | tee "$PROOF/patched-build.log"
+          xvfb-run -a swift test list --skip-build --package-path packages/ChatUI --scratch-path "$SWIFT_SCRATCH" 2>&1 | tee "$PROOF/patched-list.log"
+          status=0
+          xvfb-run -a swift test --skip-build --package-path packages/ChatUI --scratch-path "$SWIFT_SCRATCH" --filter 'ChatHistoryMediaModeTests/testArticle(RejectionErrorAndEmptyCompletionKeepDraftAndPermitRetry|PreparedSnapshotCannotSubmitStaleEditorBlocks|CancelBeforeReplyDoesNotClearReopenedEdit|SuccessForOlderContentCannotDiscardTextTypedDuringRequest)$' 2>&1 | tee "$PROOF/patched-green.log" || status=$?
+          printf '%s\n' "$status" > "$PROOF/patched-green-exit.txt"
+          test "$status" -eq 0
+          NATIVE
+      - name: Require all and only four native article regressions passed
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/article-edit-proof"
+          python3 -B - "$proof/patched-list.log" "$proof/patched-green.log" "$proof/patched-green-exit.txt" <<'PY'
+          import re, sys
+          from pathlib import Path
+          def log(path):
+              return re.sub(r'\x1b\[[0-9;]*m', '', Path(path).read_text(encoding='utf-8-sig', errors='replace'))
+          expected = {
+              'testArticleRejectionErrorAndEmptyCompletionKeepDraftAndPermitRetry',
+              'testArticlePreparedSnapshotCannotSubmitStaleEditorBlocks',
+              'testArticleCancelBeforeReplyDoesNotClearReopenedEdit',
+              'testArticleSuccessForOlderContentCannotDiscardTextTypedDuringRequest'
+          }
+          discovered = re.findall(r'^([\w.]+)/(test\w+)\s*$', log(sys.argv[1]), re.M)
+          for method in expected:
+              assert discovered.count(('ChatUITests.ChatHistoryMediaModeTests', method)) == 1, ('Missing/duplicate discovered method', method)
+          assert log(sys.argv[3]).strip() == '0', 'Nonzero test exit'
+          green = log(sys.argv[2])
+          outcomes = re.findall(r"""Test Case ['"](?:-\[)?([\w.]+)[. ](test\w+)\]?['"] (passed|failed|skipped)\b""", green)
+          assert len(outcomes) == 4, ('Unexpected outcome count', outcomes)
+          actual = {method for cls, method, status in outcomes if cls.split('.')[-1] == 'ChatHistoryMediaModeTests' and status == 'passed'}
+          assert actual == expected, ('Missing/nonpass tests', expected - actual, outcomes)
+          assert re.search(r'Executed 4 tests, with 0 failures \(0 unexpected\)', green), 'No normal four-test passed summary'
+          assert not re.search(r'\berror:', green, re.I), 'Unexpected recorded error'
+          print('Patched real EditorSession: confirmed all four native article regressions passed.')
+          PY
+          test -z "$(git status --porcelain --untracked-files=no -- packages/Loom submodules/BuildConfig third-party/widget-sandbox)"
+          test -z "$(git -C packages/Loom status --porcelain --untracked-files=no)"
+      - name: Upload native evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: article-edit-linux-proof
+          path: ${{ runner.temp }}/article-edit-proof/
+          retention-days: 1
+          if-no-files-found: ignore
