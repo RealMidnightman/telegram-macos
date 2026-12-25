@@ -56,6 +56,8 @@ jobs:
           config_pin="$(git ls-tree HEAD -- submodules/BuildConfig | awk '$1=="160000" && $2=="commit" { print $3 }')"
           [[ "$loom_pin" =~ ^[0-9a-f]{40}$ ]]
           [[ "$config_pin" =~ ^[0-9a-f]{40}$ ]]
+          test "$loom_pin" = 2f937cd393fc6c60fe5b44897e75e08e717b80ac
+          test "$config_pin" = 8b925044f883f2eb1bc96eb8faa20e118abb5d7d
           git submodule update --init -- packages/Loom submodules/BuildConfig
           test "$(git -C packages/Loom rev-parse HEAD)" = "$loom_pin"
           test "$(git -C submodules/BuildConfig rev-parse HEAD)" = "$config_pin"
@@ -87,6 +89,7 @@ jobs:
           test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$PUBLIC_IOS_SHA"
           mtproto_pin="$(git -C submodules/telegram-ios ls-tree HEAD -- third-party/mtproto-engine | awk '$1=="160000" && $2=="commit" { print $3 }')"
           [[ "$mtproto_pin" =~ ^[0-9a-f]{40}$ ]]
+          test "$mtproto_pin" = 21baadcd1cf22e088d8310c0d86767efb5abff77
           git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
           test "$(git -C submodules/telegram-ios/third-party/mtproto-engine rev-parse HEAD)" = "$mtproto_pin"
       - name: Stage real engine and build native library
