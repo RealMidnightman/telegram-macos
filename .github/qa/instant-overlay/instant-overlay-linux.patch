@@ -48,7 +48,7 @@
  import InputDataUI
  import InstantPageRendering
  import LoomCore
-@@ -8,10 +14,40 @@
+@@ -8,24 +14,57 @@
  @testable import ChatMessageContent
  
  final class InstantPageOverlayTests: ArticleTestCase {
@@ -84,13 +84,23 @@
          view.view.updateNow()
          view.view.mouseDown(with: event)
 +        #else
-+        view.view.updateNow()
+         view.view.updateNow()
+-    }
+-
 +        _ = window.send(HandedOnEvent(.primaryDown, at: point, in: window, clickCount: clicks))
 +        #endif
++        view.view.updateNow()
++    }
++
++    #if os(macOS)
+     private func tooltip(_ view: ArticlePreview, at point: CGPoint) -> String? {
          view.view.updateNow()
+         return view.view.tooltipRegions.first { $0.rect.contains(point) }?.text
      }
++
++    #endif
  
-@@ -24,8 +60,8 @@
+     func testMixedTextUsesLoomAndKeepsLinkAndSpoilerRouting() throws {
          let link = RichText.strikethrough(.url(text: .plain("Read more"), url: url, webpageId: nil))
          let spoiler = RichText.textSpoiler(text: .plain("Spoiler"))
          let sample = layout([.paragraph(link), .paragraph(spoiler)])
@@ -101,7 +111,7 @@
          let preview = view.view
          preview.updateNow()
          XCTAssertNotNil(preview.element(id: "article-paragraph/0"))
-@@ -59,14 +95,15 @@
+@@ -59,14 +98,15 @@
      func testThinkingParagraphUsesLoomShimmerAndKeepsTextInteraction() throws {
          let sample = layout([.paragraph(.plain("Before")), .thinking(.plain("Thinking")), .paragraph(.plain("After"))])
          guard case let .text(thinking) = sample.items[1], thinking.isThinking else { return XCTFail("Missing thinking paragraph") }
@@ -119,7 +129,7 @@
          let layer = try XCTUnwrap(shimmer.renderObject as? CALayer)
          let mask = try XCTUnwrap(layer.mask as? CAGradientLayer)
          XCTAssertEqual(mask.bounds.width, expanded.width + 2 * (expanded.width + 200))
-@@ -77,6 +114,7 @@
+@@ -77,6 +117,7 @@
          XCTAssertEqual(sweep.duration, 1)
          XCTAssertEqual(sweep.repeatCount, .infinity)
          XCTAssertEqual((sweep.toValue as? NSNumber)?.doubleValue, Double(expanded.width + 200))
@@ -127,7 +137,7 @@
          XCTAssertTrue(preview.subviews.isEmpty)
  
          let line = try XCTUnwrap(thinking.textItem.lines.first)
-@@ -89,20 +127,26 @@
+@@ -89,24 +130,31 @@
          let cell = InstantPageTableCell(text: .plain("Header"), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
          let layout = layout([.table(title: .empty, rows: [.init(cells: Array(repeating: cell, count: 15))], bordered: true, striped: false, compact: false)])
          guard case let .table(table)? = layout.items.first, table.isHorizontallyScrollable else { return XCTFail("Missing wide table") }
@@ -157,7 +167,12 @@
          preview.updateNow()
          XCTAssertEqual(preview.rect(of: thumb).midX, start + 27, accuracy: 0.5)
      }
-@@ -116,8 +160,8 @@
+ 
++    #if os(macOS)
+     func testHiddenTableTitleAndVisibleCellLinkUseDifferentConfirmation() throws {
+         let title = RichText.url(text: .plain("Open Telegram"), url: url, webpageId: nil)
+         let cell = InstantPageTableCell(text: .url(text: .plain(url), url: url, webpageId: nil), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
+@@ -116,8 +164,8 @@
          let titleLayout = try XCTUnwrap(table.titleSubLayout)
          let cellLayout = try XCTUnwrap(table.cells.first?.subLayout)
          let cellFrame = try XCTUnwrap(table.cells.first?.frame)
@@ -168,7 +183,16 @@
          var confirmations: [Bool] = []
          view.openUrl = { link, confirm in
              XCTAssertEqual(link.url, self.url)
-@@ -146,8 +190,8 @@
+@@ -135,6 +183,8 @@
+         }
+         XCTAssertEqual(confirmations, [true, false])
+     }
++
++    #endif
+ 
+     func testTableSpoilerClickRevealsText() throws {
+         let cell = InstantPageTableCell(text: .textSpoiler(text: .plain("Secret")), header: false, alignment: .left, verticalAlignment: .top, colspan: 1, rowspan: 1)
+@@ -146,22 +196,25 @@
          let spoiler = try XCTUnwrap(line.spoilerItems.first)
          let point = CGPoint(x: table.frame.minX + cell.frame.minX + text.frame.minX + text.textItem.alignedLineFrame(line).minX + spoiler.frame.midX,
                              y: table.frame.minY + cell.frame.minY + text.frame.minY + spoiler.frame.midY)
@@ -179,7 +203,11 @@
          XCTAssertFalse(text.textItem.isSpoilerRevealed)
          try mouseDown(view, at: point, in: window)
          XCTAssertTrue(text.textItem.isSpoilerRevealed)
-@@ -158,8 +202,8 @@
+     }
+ 
++    #if os(macOS)
+     func testButtonTooltipDecodesDestination() throws {
+         let button = InstantPageButton(text: .plain("Open"), action: .url("https://telegram.org/a%20b"), color: nil)
          let layout = layout([.buttonRow(alignment: .left, buttons: [button])])
          guard case let .buttonRow(row)? = layout.items.first else { return XCTFail("Missing button row") }
          let frame = try XCTUnwrap(row.buttons.first).frame.offsetBy(dx: row.frame.minX, dy: row.frame.minY)
@@ -189,8 +217,12 @@
 +        defer { closeOverlay(window) }
          XCTAssertEqual(tooltip(view, at: CGPoint(x: frame.midX, y: frame.midY)), "https://telegram.org/a b")
      }
++
++    #endif
  
-@@ -174,14 +218,18 @@
+     func testArticleButtonRequiresReleaseOnTheSameEnabledButton() throws {
+         let open = InstantPageButton(text: .plain("Open"), action: .url(url), color: nil)
+@@ -174,14 +227,18 @@
          }
          XCTAssertEqual(targets.count, 2)
          guard targets.count == 2 else { return }
@@ -211,7 +243,7 @@
          }
  
          try mouseDown(view, at: targets[0], in: window)
-@@ -195,8 +243,12 @@
+@@ -195,8 +252,12 @@
  
          try mouseDown(view, at: targets[0], in: window)
          let slid = CGPoint(x: targets[0].x + 9, y: targets[0].y + 2)
@@ -224,7 +256,7 @@
          try mouseUp(at: slid)
          XCTAssertEqual(actions, [.url(url), .url(url)])
  
-@@ -216,8 +268,8 @@
+@@ -216,8 +277,8 @@
          let frame = text.textItem.alignedLineFrame(line)
          let point = CGPoint(x: table.frame.minX + cell.frame.minX + text.frame.minX + frame.minX + 8,
                              y: table.frame.minY + cell.frame.minY + text.frame.minY + frame.midY)
@@ -235,7 +267,7 @@
          try mouseDown(view, at: point, in: window, clicks: 2)
          let wordWidth = line.selectRect.width
          XCTAssertGreaterThan(wordWidth, 0)
-@@ -245,12 +297,13 @@
+@@ -245,12 +306,13 @@
          }
          guard case let .text(text)? = layout.items.first else { return XCTFail("Missing spoiler text") }
          let spoiler = try XCTUnwrap(text.textItem.lines.first?.spoilerItems.first)
@@ -251,7 +283,7 @@
      private final class Responder: NSView {
          var presses = 0
          var releases = 0
-@@ -262,8 +315,8 @@
+@@ -262,8 +324,8 @@
      func testUnclaimedClicksReachTheHostAndClaimedOnesDoNot() throws {
          let link = RichText.url(text: .plain("Read more"), url: url, webpageId: nil)
          let sample = layout([.paragraph(.plain("Plain")), .paragraph(link)])
@@ -262,7 +294,7 @@
          let parent = Responder(frame: view.view.frame)
          window.contentView = parent
          parent.addSubview(view.view)
-@@ -294,8 +347,8 @@
+@@ -294,8 +356,8 @@
  
      func testPlainClicksInAnExpandedSectionStayInTheArticle() throws {
          let sample = layout([.paragraph(.plain("Outer words")), .details(title: .plain("Open"), blocks: [.paragraph(.plain("Inner words"))], expanded: true)])
@@ -273,7 +305,7 @@
          let parent = Responder(frame: view.view.frame)
          window.contentView = parent
          parent.addSubview(view.view)
-@@ -311,11 +364,13 @@
+@@ -311,11 +373,13 @@
          XCTAssertFalse(line.selectRect.isEmpty)
      }
  
