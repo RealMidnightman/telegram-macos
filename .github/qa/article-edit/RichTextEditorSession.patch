@@ -1,0 +1,171 @@
+--- a/packages/ChatUI/Sources/ChatUI/RichTextEditorSession.swift
++++ b/packages/ChatUI/Sources/ChatUI/RichTextEditorSession.swift
+@@ -75,6 +75,7 @@
+         let mode: String
+         let outgoing: [RichTextOutgoingBlock]
+         let composed: ComposedRichMessage
++        let media: [String: Media]
+         let silent: Bool
+         let schedule: ChatInteraction.Schedule?
+     }
+@@ -100,6 +101,7 @@
+     private let appearanceDisposable = MetaDisposable()
+     private let mediaDisposable = MetaDisposable()
+     private let autosaveDisposable = MetaDisposable()
++    private let articleEditDisposable = MetaDisposable()
+ 
+     private var initialDraft: (blocks: [RichTextOutgoingBlock], media: [String: Media])?
+     private var didSeedInitial = false
+@@ -107,6 +109,7 @@
+     private var didFocusInitial = false
+     private var lastAutosavedPage: InstantPage?
+     private var isConfirmingSend = false
++    private var articleEditRequest: UUID?
+     private var isClosed = false
+ 
+     private(set) var contentHeight: Int = 0
+@@ -274,6 +277,7 @@
+         appearanceDisposable.dispose()
+         mediaDisposable.dispose()
+         autosaveDisposable.dispose()
++        articleEditDisposable.dispose()
+         emojiPopover?.close()
+         emojiPopover = nil
+         snapshots.removeAll()
+@@ -474,6 +478,8 @@
+     private func finalizeCancelIfNeeded(discard: Bool) {
+         guard !isClosed else { return }
+         isClosed = true
++        articleEditRequest = nil
++        articleEditDisposable.set(nil)
+         autosaveDisposable.set(nil)
+         guard let chat, !isEditing else { return }
+         chat.storePendingRichTextEditorDraft = nil
+@@ -553,13 +559,14 @@
+     func prepareDraft() -> (Int, String) { prepareSend(silent: false, schedule: nil) }
+ 
+     func prepareSend(silent: Bool, schedule: ChatInteraction.Schedule?) -> (Int, String) {
+-        guard !isClosed, let context else { return (0, "ignore") }
++        guard !isClosed, articleEditRequest == nil, let context else { return (0, "ignore") }
+         let origin = Analytics.shared.captureContext(engine: context.engine, peerId: context.peerId, inherited: analyticsContext)
+         let analyticsPresentation = origin.beginPresentation()
+         defer { analyticsPresentation.end() }
+         let outgoing = editor.outgoingBlocks()
+         let content = richTextOutgoingHasContent(outgoing)
+-        let composed: ComposedRichMessage = content ? composeRichMessage(from: outgoing, media: mediaFileCache.media) : .empty
++        let media = mediaFileCache.media
++        let composed: ComposedRichMessage = content ? composeRichMessage(from: outgoing, media: media) : .empty
+         let rich: Bool
+         if case .rich = composed { rich = true } else { rich = false }
+         let fallback = rich && isSecretChat && secretChatRichTextFallback(from: outgoing) != nil
+@@ -570,7 +577,7 @@
+         guard content, kind != "secretEmpty" else { return (0, kind) }
+         let id = nextSnapshotId
+         nextSnapshotId += 1
+-        snapshots[id] = SendSnapshot(mode: kind == "needsPremium" ? "stripFormatting" : kind, outgoing: outgoing, composed: composed, silent: silent, schedule: schedule)
++        snapshots[id] = SendSnapshot(mode: kind == "needsPremium" ? "stripFormatting" : kind, outgoing: outgoing, composed: composed, media: media, silent: silent, schedule: schedule)
+         return (id, kind)
+     }
+ 
+@@ -604,7 +611,17 @@
+     }
+ 
+     func commitSend(snapshotId: Int, mode: String) {
+-        guard !isClosed, let snapshot = snapshots.removeValue(forKey: snapshotId), snapshot.mode == mode else { return }
++        guard !isClosed, articleEditRequest == nil, let snapshot = snapshots.removeValue(forKey: snapshotId), snapshot.mode == mode else { return }
++        if let editing {
++            let wasArticle = editing.attributes.contains(where: { $0 is RichTextMessageAttribute })
++            let isArticle: Bool
++            if case .rich = snapshot.composed { isArticle = true } else { isArticle = false }
++            if wasArticle || isArticle {
++                let currentMedia = mediaFileCache.media
++                guard editor.outgoingBlocks() == snapshot.outgoing, currentMedia.count == snapshot.media.count,
++                      snapshot.media.allSatisfy({ key, value in currentMedia[key]?.isEqual(to: value) == true }) else { return }
++            }
++        }
+         switch mode {
+         case "secretFallback":
+             guard editor.outgoingBlocks() == snapshot.outgoing,
+@@ -631,23 +648,24 @@
+     }
+ 
+     func deleteMessage() {
+-        guard !isClosed, let editing, let chat else { return }
++        guard !isClosed, articleEditRequest == nil, let editing, let chat else { return }
+         closeAfterSend()
+         chat.captureAnalyticsContext(inherited: analyticsContext).withChatPresentation { chat.deleteMessages([editing.id], nil) }
+     }
+ 
+     private func deliver(text: String, attributes: [MessageAttribute], silent: Bool, schedule: ChatInteraction.Schedule?) {
+-        guard let chat, let context, !isClosed, !isConfirmingSend else { return }
++        guard let chat, let context, !isClosed, !isConfirmingSend, articleEditRequest == nil else { return }
+         let origin = chat.captureAnalyticsContext(inherited: analyticsContext)
+         let outgoing = editor.outgoingBlocks()
+         let commit: (ChatInteraction.Schedule?) -> Void = { [weak self] selected in
+-            guard let self, !self.isClosed, !self.isConfirmingSend else { return }
++            guard let self, !self.isClosed, !self.isConfirmingSend, self.articleEditRequest == nil else { return }
+             let current = chat.captureAnalyticsContext(inherited: origin)
+             let finish = { [weak self] in
+                 guard let self else { return }
+                 self.isConfirmingSend = false
+                 guard !self.isClosed, self.editor.outgoingBlocks() == outgoing else { return }
+-                self.isClosed = true
++                let articleEdit = self.editing != nil && (self.editing?.attributes.contains(where: { $0 is RichTextMessageAttribute }) == true || attributes.contains(where: { $0 is RichTextMessageAttribute }))
++                self.isClosed = !articleEdit
+                 let source = chat.captureAnalyticsContext(inherited: current)
+                 source.withChatPresentation {
+                     var fields = attributes
+@@ -659,6 +677,10 @@
+                         let id = message.id
+                         let schedule = message.isScheduledMessage ? OutgoingScheduleInfoMessageAttribute(scheduleTime: message.scheduleTime ?? message.timestamp, repeatPeriod: message.scheduleRepeatPeriod) : nil
+                         let edit = ChatUIHooks.shared.draftMessages(context).edit(id, text, fields, schedule)
++                        if articleEdit {
++                            self.submitArticleEdit(edit, source: source, chat: chat, context: context, id: id, outgoing: outgoing)
++                            return
++                        }
+                         _ = source.preservingPresentation(edit).start(next: { [weak chat] result in
+                             guard case .done(true) = result else { return }
+                             chat?.update { state in
+@@ -672,7 +694,7 @@
+                         chat.submitDraft(text, fields, source)
+                     }
+                 }
+-                self.closeAfterSend()
++                if !articleEdit { self.closeAfterSend() }
+             }
+             if self.isEditing { finish(); return }
+             self.isConfirmingSend = true
+@@ -689,6 +711,33 @@
+         } else { commit(schedule) }
+     }
+ 
++    private func submitArticleEdit(_ edit: Signal<RequestEditMessageResult, RequestEditMessageError>, source: AnalyticsContext, chat: ChatInteraction, context: any AccountContextProtocol, id: MessageId, outgoing: [RichTextOutgoingBlock]) {
++        let request = UUID()
++        articleEditRequest = request
++        snapshots.removeAll()
++        let submittedMedia = mediaFileCache.media
++        let settle: (Bool) -> Void = { [weak self, weak chat, weak context] applied in
++            guard let self, self.articleEditRequest == request, !self.isClosed else { return }
++            self.articleEditRequest = nil
++            guard applied else {
++                if let context { LoomAppUI.toast(L.unscoped.unknownError, for: context.window) }
++                return
++            }
++            let currentMedia = self.mediaFileCache.media
++            guard self.editor.outgoingBlocks() == outgoing, currentMedia.count == submittedMedia.count,
++                  submittedMedia.allSatisfy({ key, value in currentMedia[key]?.isEqual(to: value) == true }) else { return }
++            chat?.update { state in
++                state.interfaceState.editState?.message.id == id ? state.updatedInterfaceState { $0.withoutEditMessage() } : state
++            }
++            self.closeAfterSend()
++        }
++        let disposable = source.preservingPresentation(edit |> deliverOnMainQueue).start(next: { result in
++            if case let .done(applied) = result { settle(applied) }
++        }, error: { _ in settle(false) }, completed: { settle(false) })
++        if articleEditRequest == request { articleEditDisposable.set(disposable) }
++        else { disposable.dispose() }
++    }
++
+     private func closeAfterSend() {
+         isClosed = true
+         autosaveDisposable.set(nil)
