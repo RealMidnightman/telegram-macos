@@ -1,0 +1,94 @@
+name: Native DesktopUnreadBadge Windows V3 baseline and patch proof
+'on':
+  push:
+    branches:
+    - midnight/desktop-unread-badge-proof-ci
+    paths:
+    - .github/workflows/desktop-unread-badge-windows-v3.yml
+permissions:
+  contents: read
+concurrency:
+  group: desktop-unread-badge-windows-v3-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  UPSTREAM_SHA: 9c642a9ab1a6ee0df83878376c93fa9ea898ca42
+  SCRIPT_SHA: 4192b1b8a621d50473b6925b11267bfd6592091e6f4cf0b365d43a5c5219e682
+  PYTHONUTF8: '1'
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.longpaths
+  GIT_CONFIG_VALUE_0: 'true'
+  GIT_CONFIG_KEY_1: core.autocrlf
+  GIT_CONFIG_VALUE_1: 'false'
+jobs:
+  native:
+    if: github.repository == 'RealMidnightman/telegram-macos' && github.repository_owner == 'RealMidnightman' && github.actor == 'RealMidnightman' && github.triggering_actor == 'RealMidnightman' && github.ref
+      == 'refs/heads/midnight/desktop-unread-badge-proof-ci' && github.event_name == 'push'
+    runs-on: windows-2025
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+        working-directory: checkout
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: RealMidnightman/telegram-macos
+        ref: ${{ github.sha }}
+        path: inputs
+        persist-credentials: false
+        sparse-checkout: |
+          .github/qa/desktop-unread-badge/
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: TelegramMessenger/telegram-macos
+        ref: ${{ env.UPSTREAM_SHA }}
+        path: checkout
+        persist-credentials: false
+        submodules: false
+    - name: Verify exact inputs (no external engine or renderer dependencies)
+      run: |
+        set -euo pipefail
+        test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+        test "$(git -C ../inputs rev-parse HEAD)" = "$GITHUB_SHA"
+        qa=../inputs/.github/qa/desktop-unread-badge
+        test -f packages/PlatformServices/Package.swift
+        test -f packages/BoundedInflate/Package.swift
+        test -f tools/lint-deps
+        printf '%s  %s\n' "$SCRIPT_SHA" "$qa/verify-desktop-unread-badge-windows-v3.py" | sha256sum -c -
+        test -s "$qa/desktop-unread-badge.patch"
+        test -z "$(git status --porcelain --untracked-files=no)"
+    - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+      with:
+        swift-version: swift-6.4.4-release
+        swift-build: 6.4.4-RELEASE
+        installer-args: OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1
+    - name: Select official Windows NoAsserts x64 native toolchain
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $bin = Join-Path $env:LOCALAPPDATA 'Programs\Swift\Toolchains\6.4.4+NoAsserts\usr\bin'
+        foreach ($name in @('swift.exe','swiftc.exe','swift-frontend.exe')) { if (-not (Test-Path (Join-Path $bin $name))) { throw "Missing NoAsserts binary $name" } }
+        $env:Path = "$bin;$env:Path"
+        $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $swift = swift --version
+        if ($LASTEXITCODE -or ($swift -join "`n") -notmatch 'Swift version 6\.4\.4' -or ($swift -join "`n") -notmatch 'x86_64.*windows') { throw 'Unsupported Swift toolchain' }
+        $swift
+    - name: Run real stock and patched Windows Swift test entrypoints
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $swiftPath = (Get-Command swift).Source
+        if ($swiftPath -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]' -or (Get-Command swiftc).Source -notmatch '[\\/]6\.4\.4\+NoAsserts[\\/]') { throw 'Wrong Swift compiler' }
+        $qa = Join-Path $env:GITHUB_WORKSPACE 'inputs\.github\qa\desktop-unread-badge'
+        $proof = Join-Path $env:RUNNER_TEMP 'badge-proof'
+        $scratch = 'D:/badge-v3-build'
+        python -B "$qa/verify-desktop-unread-badge-windows-v3.py" Windows "$qa/desktop-unread-badge.patch" "$scratch" "$proof"
+        if ($LASTEXITCODE) { throw "Native Windows proof failed ($LASTEXITCODE)" }
+    - name: Upload native baseline and patch evidence
+      if: ${{ always() }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: desktop-unread-badge-Windows-v3-native-proof
+        path: ${{ runner.temp }}/badge-proof/
+        retention-days: 1
+        if-no-files-found: ignore
